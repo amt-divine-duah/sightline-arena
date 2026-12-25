@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import base64
+import os
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -21,6 +24,16 @@ class VisionResponse:
     raw: dict[str, Any]
 
 
+def parse_host_port(url: str) -> tuple[str, int]:
+    parsed = urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    if parsed.port is not None:
+        port = parsed.port
+    else:
+        port = 443 if parsed.scheme == "https" else 80
+    return host, port
+
+
 class LlamaServerManager:
     """Starts and stops a local llama-server instance serving VisionPsy2-850M."""
 
@@ -30,10 +43,11 @@ class LlamaServerManager:
         self.ctx_size = ctx_size
         self._proc: subprocess.Popen[str] | None = None
         self._started_by_us = False
+        self._log_path: Path | None = None
 
     def is_healthy(self) -> bool:
         try:
-            r = httpx.get(f"{self.settings.llama_server_url}/health", timeout=2.0)
+            r = httpx.get(f"{self.settings.llama_server_url.rstrip('/')}/health", timeout=2.0)
             return r.status_code == 200
         except Exception:
             return False
@@ -51,8 +65,7 @@ class LlamaServerManager:
                 f"Missing mmproj: {self.settings.mmproj_path}. Run ./scripts/download_models.sh"
             )
 
-        host = "127.0.0.1"
-        port = self.settings.llama_server_url.rsplit(":", 1)[-1].split("/")[0]
+        host, port = parse_host_port(self.settings.llama_server_url)
         cmd = [
             self.settings.llama_server_bin,
             "-m",
@@ -62,7 +75,7 @@ class LlamaServerManager:
             "--host",
             host,
             "--port",
-            port,
+            str(port),
             "-c",
             str(self.ctx_size),
             "-np",
@@ -73,8 +86,8 @@ class LlamaServerManager:
             "--reasoning-budget",
             "0",
         ]
-        log_path = Path("/tmp/sightline-llama-server.log")
-        self._log_file = open(log_path, "w", encoding="utf-8")
+        self._log_path = Path(tempfile.gettempdir()) / f"sightline-llama-server-{os.getpid()}.log"
+        self._log_file = open(self._log_path, "w", encoding="utf-8")
         self._proc = subprocess.Popen(
             cmd,
             stdout=self._log_file,
@@ -87,11 +100,12 @@ class LlamaServerManager:
         while time.time() < deadline:
             if self._proc.poll() is not None:
                 self._log_file.flush()
-                tail = log_path.read_text(encoding="utf-8")[-1500:]
+                tail = self._log_path.read_text(encoding="utf-8")[-1500:]
                 raise RuntimeError(f"llama-server exited prematurely:\n{tail}")
             if self.is_healthy():
                 return
             time.sleep(0.5)
+        self.stop()
         raise TimeoutError(f"llama-server did not become healthy within {timeout_sec}s")
 
     def stop(self) -> None:
@@ -160,14 +174,18 @@ class VisionPsyClient:
         t0 = time.perf_counter()
         with httpx.Client(timeout=self.timeout_sec) as client:
             resp = client.post(
-                f"{self.settings.llama_server_url}/v1/chat/completions",
+                f"{self.settings.llama_server_url.rstrip('/')}/v1/chat/completions",
                 json=payload,
             )
             resp.raise_for_status()
             data = resp.json()
         elapsed = time.perf_counter() - t0
 
-        text = data["choices"][0]["message"]["content"].strip()
+        choices = data.get("choices") or []
+        if not choices or "message" not in choices[0]:
+            raise RuntimeError(f"Unexpected VisionPsy2 server response: {data}")
+        content = choices[0]["message"].get("content") or ""
+        text = str(content).strip()
         usage = data.get("usage", {})
         return VisionResponse(
             text=text,

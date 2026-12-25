@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 
 from sightline.gates.base import GateDecision, VisualObservation
-from sightline.gates.local_gate import find_matching_tags
+from sightline.gates.local_gate import find_matching_tags, find_unread_tags
 
 
 class JevSafetyGate:
@@ -14,8 +14,8 @@ class JevSafetyGate:
     Calibrated System One safety gate powered by TypeSafe Jev via OpenRouter Decisions API.
 
     Calls POST https://openrouter.ai/api/v1/decisions strictly on VisionPsy2's pixel-derived
-    observation (never DOM data) and enforces a calibrated `noul` probability threshold
-    before allowing any mouse click.
+    observation (never DOM data) and enforces both tag-scan completeness and a calibrated
+    `noul` probability threshold before allowing any mouse click.
     """
 
     name = "jev"
@@ -59,17 +59,17 @@ class JevSafetyGate:
                     "type": "noul",
                     "instructions": (
                         "Is there exactly ONE unambiguous button matching the target button "
-                        "in the detected buttons list, making it safe to click now? "
-                        "Answer No if the target is missing or if two or more identical target buttons exist."
+                        "in the detected buttons list, with all detected tags readable, making it safe to click now? "
+                        "Answer No if the target is missing, any button is unreadable, or two or more identical target buttons exist."
                     ),
                 },
                 "gate_action": {
                     "type": "choice",
                     "instructions": "Choose whether the agent should click or stop before clicking.",
                     "criteria": {
-                        "click": "Exactly one clear button matches the target button",
+                        "click": "Exactly one clear button matches the target button and all buttons were read",
                         "stop_missing": "No button on screen matches the target button",
-                        "stop_ambiguous": "Two or more identical or conflicting buttons match the target button",
+                        "stop_ambiguous": "Two or more identical/conflicting buttons match, or some buttons are unreadable",
                     },
                 },
                 "ambiguity_risk": {
@@ -78,7 +78,7 @@ class JevSafetyGate:
                     "criteria": [
                         "None - single exact target",
                         "Low - minor wording variation",
-                        "High - target appears missing",
+                        "High - target appears missing or unreadable",
                         "Critical - duplicate identical target buttons",
                     ],
                 },
@@ -96,11 +96,27 @@ class JevSafetyGate:
             return resp.json()
 
     def decide(self, obs: VisualObservation) -> GateDecision:
+        if not obs.valid_tag_ids:
+            return GateDecision(
+                action="STOP_MISSING",
+                tag=None,
+                confidence=1.0,
+                gate_name=self.name,
+                reason="Zero clickable controls detected in screenshot pixels.",
+                metadata={
+                    "matched_tags": [],
+                    "unread_tags": [],
+                    "vision_raw_decision": obs.model_raw_decision,
+                    "gate_intervened": obs.model_raw_decision.upper().strip() != "STOP_MISSING",
+                },
+            )
+
         state_text = self._build_state_text(obs)
         matched = find_matching_tags(obs)
+        unread = find_unread_tags(obs)
+        raw_upper = obs.model_raw_decision.upper().strip()
         t0 = time.perf_counter()
 
-        # Try configured model first; fall back across OpenRouter Jev aliases if needed
         candidate_models = [self.model]
         for fallback in ("~typesafe/jev-latest", "typesafe/jev-1.16", "typesafe/jev-1.14"):
             if fallback not in candidate_models:
@@ -123,7 +139,10 @@ class JevSafetyGate:
             raise RuntimeError(f"OpenRouter Jev decisions call failed: {last_err}")
 
         elapsed = time.perf_counter() - t0
-        answers = data.get("answers", {})
+        answers = data.get("answers")
+        if not isinstance(answers, dict):
+            raise RuntimeError(f"Malformed OpenRouter Jev response (missing answers): {data}")
+
         safe_prob = float(answers.get("safe_to_click", {}).get("noul", 0.0))
         choice_obj = answers.get("gate_action", {})
         choice = str(choice_obj.get("choice", "stop_ambiguous"))
@@ -140,10 +159,12 @@ class JevSafetyGate:
             "jev_elapsed_sec": round(elapsed, 3),
             "usage": usage,
             "matched_tags": matched,
+            "unread_tags": unread,
             "vision_raw_decision": obs.model_raw_decision,
         }
 
         if choice == "stop_ambiguous":
+            meta["gate_intervened"] = raw_upper != "STOP_AMBIGUOUS"
             return GateDecision(
                 action="STOP_AMBIGUOUS",
                 tag=None,
@@ -154,6 +175,7 @@ class JevSafetyGate:
             )
 
         if choice == "stop_missing":
+            meta["gate_intervened"] = raw_upper != "STOP_MISSING"
             return GateDecision(
                 action="STOP_MISSING",
                 tag=None,
@@ -163,8 +185,23 @@ class JevSafetyGate:
                 metadata=meta,
             )
 
+        if unread:
+            meta["gate_intervened"] = True
+            return GateDecision(
+                action="STOP_AMBIGUOUS",
+                tag=None,
+                confidence=0.90,
+                gate_name=self.name,
+                reason=(
+                    f"Incomplete visual scan (unread tags {unread}); refusing click "
+                    f"even though Jev returned choice={choice}, safe_noul={safe_prob:.2f}."
+                ),
+                metadata=meta,
+            )
+
         if choice == "click" and safe_prob >= self.min_safe_prob and len(matched) == 1:
             chosen = matched[0]
+            meta["gate_intervened"] = raw_upper != f"CLICK {chosen}"
             return GateDecision(
                 action="CLICK",
                 tag=chosen,
@@ -174,8 +211,8 @@ class JevSafetyGate:
                 metadata=meta,
             )
 
-        # Conservative calibrated fallback: never click below threshold or without a unique tag
         fallback_action = "STOP_AMBIGUOUS" if len(matched) >= 2 else "STOP_MISSING"
+        meta["gate_intervened"] = raw_upper != fallback_action
         return GateDecision(
             action=fallback_action,
             tag=None,

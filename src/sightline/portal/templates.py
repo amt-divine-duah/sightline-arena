@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 LayoutMode = Literal[
@@ -346,8 +347,8 @@ def render_portal_html(layout: LayoutMode, run_id: str) -> str:
 <body>
   {body_html}
   <script>
-    const RUN_ID = {run_id!r};
-    const LAYOUT = {layout!r};
+    const RUN_ID = {json.dumps(run_id).replace("</", "<\\/")};
+    const LAYOUT = {json.dumps(layout).replace("</", "<\\/")};
 
     async function recordClick(btnId, label, event) {{
       const payload = {{

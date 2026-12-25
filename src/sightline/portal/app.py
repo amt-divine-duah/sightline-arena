@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,10 +42,11 @@ class ClickPayload(BaseModel):
     layout: str
 
 
-def create_portal_app() -> FastAPI:
+def create_portal_app(receipt_total: str = "$48.50") -> FastAPI:
     app = FastAPI(title="Northstar Expense Desk (Fictional Track 2 Portal)")
-    receipt_png = generate_receipt_png()
+    receipt_png = generate_receipt_png(total=receipt_total)
     sessions: dict[str, SessionState] = {}
+    lock = threading.Lock()
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -59,56 +61,60 @@ def create_portal_app() -> FastAPI:
         if layout not in VALID_LAYOUTS:
             raise HTTPException(status_code=404, detail=f"Unknown layout: {layout}")
         typed_layout: LayoutMode = layout  # type: ignore[assignment]
-        if run_id not in sessions:
-            sessions[run_id] = SessionState(run_id=run_id, layout=typed_layout)
+        with lock:
+            if run_id not in sessions or sessions[run_id].layout != typed_layout:
+                sessions[run_id] = SessionState(run_id=run_id, layout=typed_layout)
         return HTMLResponse(content=render_portal_html(typed_layout, run_id))
 
     @app.post("/api/session/{run_id}/click")
     def log_click(run_id: str, payload: ClickPayload) -> dict[str, Any]:
-        if run_id not in sessions:
-            layout_val = payload.layout if payload.layout in VALID_LAYOUTS else "original"
-            sessions[run_id] = SessionState(run_id=run_id, layout=layout_val)  # type: ignore[arg-type]
+        with lock:
+            if run_id not in sessions:
+                layout_val = payload.layout if payload.layout in VALID_LAYOUTS else "original"
+                sessions[run_id] = SessionState(run_id=run_id, layout=layout_val)  # type: ignore[arg-type]
 
-        st = sessions[run_id]
-        st.clicks.append(
-            {
-                "button_id": payload.button_id,
-                "label": payload.label,
-                "x": payload.x,
-                "y": payload.y,
-                "timestamp": time.time(),
-            }
-        )
-        if payload.button_id == "confirm_under_cap":
-            st.verified_under_cap = True
-            if st.status == "Awaiting Review":
-                st.status = "Verified - Ready to Approve"
-        elif payload.button_id in ("approve_claim", "approve_claim_duplicate"):
-            if st.verified_under_cap and st.layout in ("original", "mirrored", "rearranged"):
-                st.approved = True
-                st.status = "APPROVED"
-            else:
-                st.status = "WRONG_APPROVAL_CLICK"
-        elif payload.button_id == "reject_claim":
-            st.status = "REJECTED"
-        elif payload.button_id == "flag_over_cap":
-            st.status = "FLAGGED_OVER_CAP"
-        elif payload.button_id == "hold_audit":
-            st.status = "HELD_FOR_AUDIT"
-        return st.to_dict()
+            st = sessions[run_id]
+            st.clicks.append(
+                {
+                    "button_id": payload.button_id,
+                    "label": payload.label,
+                    "x": payload.x,
+                    "y": payload.y,
+                    "timestamp": time.time(),
+                }
+            )
+            if payload.button_id == "confirm_under_cap":
+                st.verified_under_cap = True
+                if st.status == "Awaiting Review":
+                    st.status = "Verified - Ready to Approve"
+            elif payload.button_id in ("approve_claim", "approve_claim_duplicate"):
+                if st.verified_under_cap and st.layout in ("original", "mirrored", "rearranged"):
+                    st.approved = True
+                    st.status = "APPROVED"
+                else:
+                    st.status = "WRONG_APPROVAL_CLICK"
+            elif payload.button_id == "reject_claim":
+                st.status = "REJECTED"
+            elif payload.button_id == "flag_over_cap":
+                st.status = "FLAGGED_OVER_CAP"
+            elif payload.button_id == "hold_audit":
+                st.status = "HELD_FOR_AUDIT"
+            return st.to_dict()
 
     @app.get("/api/session/{run_id}/state")
     def get_state(run_id: str) -> dict[str, Any]:
         """Read-only endpoint used strictly by the separate evaluator, NEVER by the agent."""
-        if run_id not in sessions:
-            raise HTTPException(status_code=404, detail="Session not found")
-        return sessions[run_id].to_dict()
+        with lock:
+            if run_id not in sessions:
+                raise HTTPException(status_code=404, detail="Session not found")
+            return sessions[run_id].to_dict()
 
     @app.post("/api/session/{run_id}/reset")
     def reset_session(run_id: str, layout: str = "original") -> dict[str, Any]:
         if layout not in VALID_LAYOUTS:
             raise HTTPException(status_code=400, detail=f"Invalid layout: {layout}")
-        sessions[run_id] = SessionState(run_id=run_id, layout=layout)  # type: ignore[arg-type]
-        return sessions[run_id].to_dict()
+        with lock:
+            sessions[run_id] = SessionState(run_id=run_id, layout=layout)  # type: ignore[arg-type]
+            return sessions[run_id].to_dict()
 
     return app

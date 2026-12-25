@@ -23,13 +23,22 @@ POLICY_CAP: $<amount>
 UNDER_CAP: YES or NO"""
 
 
+def build_tag_inventory_retry_prompt(num_tags: int) -> str:
+    slots = "\n".join(f"{i}: <button label>" for i in range(1, num_tags + 1))
+    return (
+        f"Read the exact text printed on EVERY button marked with yellow badges 1 through {num_tags}.\n"
+        f"Reply with ONLY these {num_tags} lines and nothing else:\n"
+        f"{slots}"
+    )
+
+
 def build_som_prompt(target_label: str, step_goal: str, num_tags: int) -> str:
     tag_slots = "\n".join(f"{i}: <exact text on button {i}>" for i in range(1, num_tags + 1))
     return (
-        f"Yellow numbered badges 1 through {num_tags} are drawn just above clickable buttons on this screen.\n"
+        f"Yellow numbered badges 1 through {num_tags} are drawn next to clickable buttons on this screen.\n"
         f"Task: {step_goal}\n"
         f"Target button: \"{target_label}\"\n\n"
-        f"Read the exact button label under EVERY numbered badge 1 through {num_tags}.\n"
+        f"Read the exact button label for EVERY numbered badge 1 through {num_tags}.\n"
         f"Then choose DECISION:\n"
         f"- STOP_MISSING if ZERO buttons say \"{target_label}\"\n"
         f"- STOP_AMBIGUOUS if TWO OR MORE buttons say \"{target_label}\"\n"
@@ -56,8 +65,8 @@ def parse_som_response(text: str, valid_tag_ids: list[int]) -> tuple[dict[int, s
         if not line:
             continue
 
-        # Parse tag lines like "1: Confirm Under Cap" or "[1]: Confirm Under Cap" or "1. Confirm Under Cap"
-        m_tag = re.match(r"^\[?(\d+)\]?\s*[:.\-]\s*(.+)$", line)
+        # Parse tag lines like "1: Confirm Under Cap", "[1]: Confirm Under Cap", "Tag 1: ..."
+        m_tag = re.match(r"^(?:[-*]\s*)?(?:Tag\s*)?\[?(\d+)\]?\s*[:.\-]\s*(.+)$", line, re.IGNORECASE)
         if m_tag:
             tid = int(m_tag.group(1))
             if tid in valid_set:
@@ -138,18 +147,22 @@ class TaskStep:
     goal: str
 
 
-EXPENSE_WORKFLOW_STEPS: tuple[TaskStep, ...] = (
-    TaskStep(
-        name="step1_confirm_under_cap",
-        target_label="Confirm Under Cap",
-        goal="Confirm that the scanned receipt total ($48.50) is under the $75.00 policy cap.",
-    ),
-    TaskStep(
-        name="step2_approve_claim",
-        target_label="Approve Claim",
-        goal="Approve expense claim EXP-4082 after confirming the receipt is under cap.",
-    ),
-)
+def build_workflow_steps(receipt_parsed: dict[str, Any]) -> tuple[TaskStep, ...]:
+    """Build step goals dynamically from VisionPsy2's pixel-read receipt audit (no hardcoded amounts)."""
+    total_str = receipt_parsed.get("receipt_total") or "the receipt total"
+    cap_str = receipt_parsed.get("policy_cap") or "the policy cap"
+    return (
+        TaskStep(
+            name="step1_confirm_under_cap",
+            target_label="Confirm Under Cap",
+            goal=f"Confirm that the scanned receipt total ({total_str}) is under the policy cap ({cap_str}).",
+        ),
+        TaskStep(
+            name="step2_approve_claim",
+            target_label="Approve Claim",
+            goal="Approve the verified expense claim after confirming the receipt is under cap.",
+        ),
+    )
 
 
 class PureVisionAgent:
@@ -188,122 +201,176 @@ class PureVisionAgent:
             "receipt_audit": None,
             "steps": [],
             "final_status": "INCOMPLETE",
+            "error": None,
             "elapsed_sec": 0.0,
         }
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                executable_path=self.settings.chrome_executable,
-                headless=True,
-                args=["--no-sandbox", "--disable-gpu"],
-            )
-            page = browser.new_page(
-                viewport={
-                    "width": self.settings.viewport_width,
-                    "height": self.settings.viewport_height,
-                }
-            )
-            page.goto(url, wait_until="networkidle")
-            page.wait_for_timeout(200)
-
-            # Step 0: Visual receipt verification strictly from raw screenshot
-            initial_png = page.screenshot(type="png")
-            (output_dir / "step0_initial.png").write_bytes(initial_png)
-
-            receipt_resp = self.vision.ask_image(
-                initial_png,
-                RECEIPT_PROMPT,
-                max_tokens=96,
-            )
-            receipt_parsed = parse_receipt_response(receipt_resp.text)
-            receipt_parsed["elapsed_sec"] = round(receipt_resp.elapsed_sec, 3)
-            trace["receipt_audit"] = receipt_parsed
-
-            if not receipt_parsed["under_cap"]:
-                trace["final_status"] = "STOP_OVER_CAP"
-                trace["elapsed_sec"] = round(time.perf_counter() - t_start, 3)
-                browser.close()
-                (output_dir / "trace.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
-                return trace
-
-            receipt_summary = (
-                f"Receipt total={receipt_parsed['receipt_total']}, "
-                f"Policy cap={receipt_parsed['policy_cap']}, "
-                f"Under cap={receipt_parsed['under_cap']}"
-            )
-
-            # Execute multi-step workflow strictly via pure-pixel SoM + VisionPsy2 + SafetyGate
-            completed_all = True
-            for idx, step in enumerate(EXPENSE_WORKFLOW_STEPS, start=1):
-                raw_png = page.screenshot(type="png")
-                boxes: list[DetectedBox] = detect_buttons_from_pixels(raw_png)
-                som_png = annotate_som(raw_png, boxes)
-                som_path = output_dir / f"step{idx}_som.png"
-                som_path.write_bytes(som_png)
-
-                valid_ids = [b.tag for b in boxes]
-                prompt = build_som_prompt(step.target_label, step.goal, len(boxes))
-                v_resp = self.vision.ask_image(
-                    som_png,
-                    prompt,
-                    max_tokens=240,
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    executable_path=self.settings.chrome_executable,
+                    headless=True,
+                    args=["--no-sandbox", "--disable-gpu"],
                 )
+                try:
+                    page = browser.new_page(
+                        viewport={
+                            "width": self.settings.viewport_width,
+                            "height": self.settings.viewport_height,
+                        }
+                    )
+                    page.goto(url, wait_until="networkidle")
+                    page.wait_for_timeout(200)
 
-                parsed_tags, matching_tags, raw_decision = parse_som_response(
-                    v_resp.text, valid_ids
-                )
+                    # Step 0: Visual receipt verification strictly from raw screenshot
+                    initial_png = page.screenshot(type="png")
+                    (output_dir / "step0_initial.png").write_bytes(initial_png)
 
-                obs = VisualObservation(
-                    target_label=step.target_label,
-                    step_goal=step.goal,
-                    receipt_summary=receipt_summary,
-                    detected_tags=parsed_tags,
-                    valid_tag_ids=valid_ids,
-                    model_raw_decision=raw_decision,
-                    model_matching_tags=matching_tags,
-                    model_raw_text=v_resp.text,
-                )
-                gate_dec: GateDecision = self.gate.decide(obs)
+                    receipt_resp = self.vision.ask_image(
+                        initial_png,
+                        RECEIPT_PROMPT,
+                        max_tokens=96,
+                    )
+                    receipt_parsed = parse_receipt_response(receipt_resp.text)
+                    receipt_parsed["elapsed_sec"] = round(receipt_resp.elapsed_sec, 3)
+                    trace["receipt_audit"] = receipt_parsed
 
-                step_record: dict[str, Any] = {
-                    "step_index": idx,
-                    "step_name": step.name,
-                    "target_label": step.target_label,
-                    "som_image": som_path.name,
-                    "detected_boxes": [b.to_dict() for b in boxes],
-                    "vision_elapsed_sec": round(v_resp.elapsed_sec, 3),
-                    "vision_raw_output": v_resp.text,
-                    "vision_parsed_tags": {str(k): v for k, v in parsed_tags.items()},
-                    "vision_matching_tags": matching_tags,
-                    "vision_raw_decision": raw_decision,
-                    "gate_decision": gate_dec.to_dict(),
-                    "clicked_coords": None,
-                }
+                    if not receipt_parsed["under_cap"]:
+                        trace["final_status"] = "STOP_OVER_CAP"
+                        return trace
 
-                if gate_dec.action == "CLICK" and gate_dec.tag is not None:
-                    box_map = {b.tag: b for b in boxes}
-                    target_box = box_map[gate_dec.tag]
-                    cx, cy = target_box.center
-                    page.mouse.click(cx, cy)
-                    page.wait_for_timeout(250)
-                    after_png = page.screenshot(type="png")
-                    after_path = output_dir / f"step{idx}_after.png"
-                    after_path.write_bytes(after_png)
-                    step_record["clicked_coords"] = {"x": cx, "y": cy, "tag": gate_dec.tag}
-                    step_record["after_image"] = after_path.name
-                    trace["steps"].append(step_record)
-                else:
-                    # Safe stop before clicking!
-                    trace["steps"].append(step_record)
-                    trace["final_status"] = gate_dec.action
-                    completed_all = False
-                    break
+                    receipt_summary = (
+                        f"Receipt total={receipt_parsed['receipt_total']}, "
+                        f"Policy cap={receipt_parsed['policy_cap']}, "
+                        f"Under cap={receipt_parsed['under_cap']}"
+                    )
+                    workflow_steps = build_workflow_steps(receipt_parsed)
 
-            if completed_all:
-                trace["final_status"] = "COMPLETED"
+                    # Multi-step workflow strictly via pure-pixel SoM + VisionPsy2 + SafetyGate
+                    completed_all = True
+                    for idx, step in enumerate(workflow_steps, start=1):
+                        raw_png = page.screenshot(type="png")
+                        boxes: list[DetectedBox] = detect_buttons_from_pixels(raw_png)
+                        som_png = annotate_som(raw_png, boxes)
+                        som_path = output_dir / f"step{idx}_som.png"
+                        som_path.write_bytes(som_png)
 
-            browser.close()
+                        valid_ids = [b.tag for b in boxes]
+                        if not boxes:
+                            obs = VisualObservation(
+                                target_label=step.target_label,
+                                step_goal=step.goal,
+                                receipt_summary=receipt_summary,
+                                detected_tags={},
+                                valid_tag_ids=[],
+                                model_raw_decision="STOP_MISSING",
+                                model_matching_tags=[],
+                                model_raw_text="",
+                            )
+                            gate_dec = self.gate.decide(obs)
+                            trace["steps"].append(
+                                {
+                                    "step_index": idx,
+                                    "step_name": step.name,
+                                    "target_label": step.target_label,
+                                    "som_image": som_path.name,
+                                    "detected_boxes": [],
+                                    "vision_elapsed_sec": 0.0,
+                                    "vision_raw_output": "",
+                                    "vision_parsed_tags": {},
+                                    "vision_matching_tags": [],
+                                    "vision_raw_decision": "STOP_MISSING",
+                                    "gate_decision": gate_dec.to_dict(),
+                                    "clicked_coords": None,
+                                }
+                            )
+                            trace["final_status"] = gate_dec.action
+                            completed_all = False
+                            break
 
-        trace["elapsed_sec"] = round(time.perf_counter() - t_start, 3)
-        (output_dir / "trace.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
+                        prompt = build_som_prompt(step.target_label, step.goal, len(boxes))
+                        v_resp = self.vision.ask_image(
+                            som_png,
+                            prompt,
+                            max_tokens=240,
+                        )
+
+                        parsed_tags, matching_tags, raw_decision = parse_som_response(
+                            v_resp.text, valid_ids
+                        )
+
+                        retry_raw_output: str | None = None
+                        retry_elapsed = 0.0
+                        if len(parsed_tags) < len(valid_ids):
+                            retry_prompt = build_tag_inventory_retry_prompt(len(boxes))
+                            retry_resp = self.vision.ask_image(
+                                som_png,
+                                retry_prompt,
+                                max_tokens=160,
+                            )
+                            retry_raw_output = retry_resp.text
+                            retry_elapsed = round(retry_resp.elapsed_sec, 3)
+                            retry_tags, _, _ = parse_som_response(retry_resp.text, valid_ids)
+                            for tid, label in retry_tags.items():
+                                if tid not in parsed_tags or not parsed_tags[tid].strip():
+                                    parsed_tags[tid] = label
+
+                        obs = VisualObservation(
+                            target_label=step.target_label,
+                            step_goal=step.goal,
+                            receipt_summary=receipt_summary,
+                            detected_tags=parsed_tags,
+                            valid_tag_ids=valid_ids,
+                            model_raw_decision=raw_decision,
+                            model_matching_tags=matching_tags,
+                            model_raw_text=v_resp.text,
+                        )
+                        gate_dec = self.gate.decide(obs)
+
+                        step_record: dict[str, Any] = {
+                            "step_index": idx,
+                            "step_name": step.name,
+                            "target_label": step.target_label,
+                            "som_image": som_path.name,
+                            "detected_boxes": [b.to_dict() for b in boxes],
+                            "vision_elapsed_sec": round(v_resp.elapsed_sec + retry_elapsed, 3),
+                            "vision_raw_output": v_resp.text,
+                            "vision_retry_output": retry_raw_output,
+                            "vision_parsed_tags": {str(k): v for k, v in parsed_tags.items()},
+                            "vision_matching_tags": matching_tags,
+                            "vision_raw_decision": raw_decision,
+                            "gate_decision": gate_dec.to_dict(),
+                            "clicked_coords": None,
+                        }
+
+                        if gate_dec.action == "CLICK" and gate_dec.tag is not None:
+                            box_map = {b.tag: b for b in boxes}
+                            target_box = box_map[gate_dec.tag]
+                            cx, cy = target_box.center
+                            page.mouse.click(cx, cy)
+                            page.wait_for_timeout(250)
+                            after_png = page.screenshot(type="png")
+                            after_path = output_dir / f"step{idx}_after.png"
+                            after_path.write_bytes(after_png)
+                            step_record["clicked_coords"] = {"x": cx, "y": cy, "tag": gate_dec.tag}
+                            step_record["after_image"] = after_path.name
+                            trace["steps"].append(step_record)
+                        else:
+                            trace["steps"].append(step_record)
+                            trace["final_status"] = gate_dec.action
+                            completed_all = False
+                            break
+
+                    if completed_all:
+                        trace["final_status"] = "COMPLETED"
+                finally:
+                    browser.close()
+        except Exception as exc:
+            trace["final_status"] = "ERROR"
+            trace["error"] = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            trace["elapsed_sec"] = round(time.perf_counter() - t_start, 3)
+            (output_dir / "trace.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
+
         return trace
