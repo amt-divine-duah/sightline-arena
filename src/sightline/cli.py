@@ -13,7 +13,7 @@ import uvicorn
 
 from sightline.agent.runner import PureVisionAgent
 from sightline.config import DEFAULT_RUNS_DIR, PROJECT_ROOT, Settings
-from sightline.evaluator.verify import ALL_LAYOUTS, verify_suite
+from sightline.evaluator.verify import ALL_LAYOUTS, render_comparison_markdown, verify_suite
 from sightline.gates.base import SafetyGate
 from sightline.gates.jev_gate import JevSafetyGate
 from sightline.gates.local_gate import LocalSafetyGate
@@ -115,6 +115,19 @@ def cmd_eval(args: argparse.Namespace) -> None:
         portal_server.should_exit = True
 
 
+def cmd_compare(args: argparse.Namespace) -> None:
+    local_dir = Path(args.local_dir)
+    jev_dir = Path(args.jev_dir)
+    output_path = Path(args.output)
+    md = render_comparison_markdown(
+        local_suite_dir=local_dir,
+        jev_suite_dir=jev_dir,
+        assets_rel_prefix=args.assets_prefix,
+    )
+    output_path.write_text(md, encoding="utf-8")
+    print(f"[sightline] Wrote side-by-side comparison report to {output_path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="sightline", description="SightLine Arena Track 2 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -130,6 +143,13 @@ def main() -> None:
     p_eval.add_argument("--layouts", nargs="*", default=None)
     p_eval.add_argument("--write-root-results", action="store_true")
     p_eval.set_defaults(func=cmd_eval)
+
+    p_cmp = sub.add_parser("compare", help="Generate side-by-side Local vs. Jev RESULTS.md")
+    p_cmp.add_argument("local_dir", help="Path to local gate run directory")
+    p_cmp.add_argument("jev_dir", help="Path to Jev gate run directory")
+    p_cmp.add_argument("--output", default=str(PROJECT_ROOT / "RESULTS.md"))
+    p_cmp.add_argument("--assets-prefix", default="assets/results")
+    p_cmp.set_defaults(func=cmd_compare)
 
     args = parser.parse_args()
     args.func(args)
