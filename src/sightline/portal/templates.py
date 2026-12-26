@@ -20,10 +20,11 @@ VALID_LAYOUTS: tuple[LayoutMode, ...] = (
 )
 
 
-def render_portal_html(layout: LayoutMode, run_id: str) -> str:
+def render_portal_html(layout: LayoutMode, run_id: str, base_path: str = "") -> str:
     """Render Northstar Expense Desk in one of the 5 Track 2 Chaos layouts."""
     if layout not in VALID_LAYOUTS:
         raise ValueError(f"Unsupported layout: {layout}")
+    prefix = base_path.rstrip("/")
 
     is_mirrored = layout == "mirrored"
     is_rearranged = layout == "rearranged"
@@ -85,7 +86,7 @@ def render_portal_html(layout: LayoutMode, run_id: str) -> str:
     <section class="panel receipt-panel">
       <h2>{receipt_heading}</h2>
       <div class="receipt-frame">
-        <img src="/receipt.png" alt="Scanned Receipt" width="360" height="320" />
+        <img src="{prefix}/receipt.png" alt="Scanned Receipt" width="360" height="320" />
       </div>
     </section>
     """
@@ -349,6 +350,7 @@ def render_portal_html(layout: LayoutMode, run_id: str) -> str:
   <script>
     const RUN_ID = {json.dumps(run_id).replace("</", "<\\/")};
     const LAYOUT = {json.dumps(layout).replace("</", "<\\/")};
+    const API_PREFIX = {json.dumps(prefix).replace("</", "<\\/")};
 
     async function recordClick(btnId, label, event) {{
       const payload = {{
@@ -359,7 +361,7 @@ def render_portal_html(layout: LayoutMode, run_id: str) -> str:
         layout: LAYOUT
       }};
       try {{
-        const res = await fetch('/api/session/' + encodeURIComponent(RUN_ID) + '/click', {{
+        const res = await fetch(API_PREFIX + '/api/session/' + encodeURIComponent(RUN_ID) + '/click', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify(payload)

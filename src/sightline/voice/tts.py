@@ -55,12 +55,13 @@ def build_verdict_narration(trace: dict[str, Any]) -> str:
     steps = trace.get("steps") or []
     ra = trace.get("receipt_audit") or {}
     total = ra.get("receipt_total") or "unknown amount"
-    cap = ra.get("policy_cap") or "policy cap"
+    raw_cap = str(ra.get("policy_cap") or "policy cap")
+    cap = raw_cap.replace("max", "").strip() or "policy cap"
 
     if status == "COMPLETED":
         return (
             f"Completed the {layout} layout using the {gate_label}. "
-            f"VisionPsy2 read the receipt total of {total} under the {cap} cap, "
+            f"VisionPsy2 read the receipt total of {total} under the {cap} policy cap, "
             f"confirmed under cap, and approved the claim with zero wrong clicks."
         )
 

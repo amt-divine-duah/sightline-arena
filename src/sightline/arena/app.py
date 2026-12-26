@@ -214,7 +214,13 @@ def create_arena_app(
         if not audio_bytes:
             raise HTTPException(status_code=400, detail="Empty audio upload")
         suffix = Path(file.filename or "command.wav").suffix or ".wav"
-        tr = stt_engine.transcribe_bytes(audio_bytes, suffix=suffix)
+        try:
+            tr = stt_engine.transcribe_bytes(audio_bytes, suffix=suffix)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported or corrupted audio file ({type(exc).__name__}). Please upload a valid WAV, MP3, or OGG recording.",
+            ) from exc
         cmd = parse_voice_command(tr.text)
         return {
             "transcript": tr.text,

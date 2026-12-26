@@ -246,6 +246,7 @@ def render_arena_html() -> str:
         <button class="tab-btn" data-step="0">Step 0: Receipt</button>
         <button class="tab-btn" data-step="1">Step 1: Confirm Cap</button>
         <button class="tab-btn active" data-step="2">Step 2: Approve / Stop</button>
+        <button class="tab-btn" id="btn-toggle-after" title="Toggle between Set-of-Mark input and post-click screenshot">View: SoM Overlay</button>
       </div>
     </section>
 
@@ -277,6 +278,8 @@ def render_arena_html() -> str:
       rightData: null,
       layout: "duplicate_target",
       step: 2,
+      showAfter: false,
+      lastAudioUrl: null,
       recording: false,
       mediaCtx: null,
       mediaStream: null,
@@ -296,9 +299,12 @@ def render_arena_html() -> str:
       document.querySelectorAll("#layout-tabs .tab-btn").forEach(b => {
         b.classList.toggle("active", b.dataset.layout === state.layout);
       });
-      document.querySelectorAll("#step-tabs .tab-btn").forEach(b => {
+      document.querySelectorAll("#step-tabs .tab-btn[data-step]").forEach(b => {
         b.classList.toggle("active", Number(b.dataset.step) === state.step);
       });
+      const toggleBtn = document.getElementById("btn-toggle-after");
+      toggleBtn.textContent = state.showAfter ? "View: After Click" : "View: SoM Overlay";
+      toggleBtn.classList.toggle("active", state.showAfter);
       const link = document.getElementById("portal-link");
       link.href = `/demo-portal/portal/${encodeURIComponent(state.layout)}/arena-preview`;
       link.textContent = `Open Northstar Desk (${state.layout})`;
@@ -326,7 +332,9 @@ def render_arena_html() -> str:
         imgFile = "step0_initial.png";
       } else {
         stepObj = (trace.steps || []).find(s => s.step_index === state.step) || (trace.steps || [])[trace.steps.length - 1];
-        if (stepObj) imgFile = stepObj.som_image || "step0_initial.png";
+        if (stepObj) {
+          imgFile = (state.showAfter && stepObj.after_image) ? stepObj.after_image : (stepObj.som_image || "step0_initial.png");
+        }
       }
 
       const imgUrl = `/api/arena/image/${encodeURIComponent(suiteData.suite_id)}/${encodeURIComponent(state.layout)}/${encodeURIComponent(imgFile)}`;
@@ -411,11 +419,16 @@ def render_arena_html() -> str:
         const ls = l.summary;
         document.getElementById("pill-local").textContent =
           `${ls.completed_tasks}/3 layouts · ${ls.correct_stops}/2 stops · ${ls.wrong_clicks} wrong · $0.00`;
+      } else {
+        document.getElementById("pill-raw").textContent = "Run sightline eval --gate local";
+        document.getElementById("pill-local").textContent = "No local run yet";
       }
       if (r) {
         const rs = r.summary;
         document.getElementById("pill-jev").textContent =
           `${rs.completed_tasks}/3 layouts · ${rs.correct_stops}/2 stops · ${rs.wrong_clicks} wrong · ${rs.gate_interventions} overrides`;
+      } else {
+        document.getElementById("pill-jev").textContent = "Optional (--gate jev)";
       }
     }
 
@@ -433,26 +446,45 @@ def render_arena_html() -> str:
       return await res.json();
     }
 
+    async function extractErrorText(res) {
+      const raw = await res.text();
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.detail) return String(parsed.detail);
+      } catch (_) {}
+      return raw || `HTTP ${res.status}`;
+    }
+
     async function speakCurrentVerdict(preferredGate = "jev", customText = null) {
       const targetSuite = preferredGate === "local" ? state.leftId : (state.rightId || state.leftId);
-      setVoiceStatus("Synthesizing spoken verdict with local Piper TTS...");
-      const body = customText ? { text: customText } : { suite_id: targetSuite, layout: state.layout };
-      const res = await fetch("/api/voice/speak", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        setVoiceStatus("Piper TTS failed: " + await res.text());
+      if (!customText && !targetSuite) {
+        setVoiceStatus("No benchmark run loaded yet. Run 'uv run sightline eval --gate local' first.");
         return;
       }
-      const narration = res.headers.get("X-Sightline-Narration") || customText || "Playing verdict";
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const audio = document.getElementById("tts-audio");
-      audio.src = url;
-      audio.play().catch(() => {});
-      setVoiceStatus("Piper TTS: " + narration);
+      setVoiceStatus("Synthesizing spoken verdict with local Piper TTS...");
+      try {
+        const body = customText ? { text: customText } : { suite_id: targetSuite, layout: state.layout };
+        const res = await fetch("/api/voice/speak", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          setVoiceStatus("Piper TTS error: " + await extractErrorText(res));
+          return;
+        }
+        const narration = res.headers.get("X-Sightline-Narration") || customText || "Playing verdict";
+        const blob = await res.blob();
+        if (state.lastAudioUrl) URL.revokeObjectURL(state.lastAudioUrl);
+        const url = URL.createObjectURL(blob);
+        state.lastAudioUrl = url;
+        const audio = document.getElementById("tts-audio");
+        audio.src = url;
+        audio.play().catch(() => {});
+        setVoiceStatus("Piper TTS: " + narration);
+      } catch (err) {
+        setVoiceStatus("Piper TTS request failed: " + err.message);
+      }
     }
 
     async function applyVoiceCommand(payload) {
@@ -530,8 +562,16 @@ def render_arena_html() -> str:
         setVoiceStatus("Transcribing audio locally...");
         const fd = new FormData();
         fd.append("file", wavBlob, "mic.wav");
-        const res = await fetch("/api/voice/command", { method: "POST", body: fd });
-        await applyVoiceCommand(await res.json());
+        try {
+          const res = await fetch("/api/voice/command", { method: "POST", body: fd });
+          if (!res.ok) {
+            setVoiceStatus("STT error: " + await extractErrorText(res));
+            return;
+          }
+          await applyVoiceCommand(await res.json());
+        } catch (err) {
+          setVoiceStatus("Voice command request failed: " + err.message);
+        }
       }
     }
 
@@ -566,37 +606,58 @@ def render_arena_html() -> str:
       document.querySelectorAll("#layout-tabs .tab-btn").forEach(b => {
         b.addEventListener("click", () => { state.layout = b.dataset.layout; renderAll(); });
       });
-      document.querySelectorAll("#step-tabs .tab-btn").forEach(b => {
+      document.querySelectorAll("#step-tabs .tab-btn[data-step]").forEach(b => {
         b.addEventListener("click", () => { state.step = Number(b.dataset.step); renderAll(); });
+      });
+      document.getElementById("btn-toggle-after").addEventListener("click", () => {
+        state.showAfter = !state.showAfter;
+        renderAll();
       });
       document.getElementById("btn-mic").addEventListener("click", toggleMic);
       document.getElementById("btn-speak").addEventListener("click", () => speakCurrentVerdict("jev"));
       document.getElementById("wav-upload").addEventListener("change", async ev => {
         const f = ev.target.files && ev.target.files[0];
+        ev.target.value = "";
         if (!f) return;
         setVoiceStatus("Transcribing uploaded audio locally...");
-        const fd = new FormData();
-        fd.append("file", f, f.name);
-        const r = await fetch("/api/voice/command", { method: "POST", body: fd });
-        await applyVoiceCommand(await r.json());
+        try {
+          const fd = new FormData();
+          fd.append("file", f, f.name);
+          const r = await fetch("/api/voice/command", { method: "POST", body: fd });
+          if (!r.ok) {
+            setVoiceStatus("Upload error: " + await extractErrorText(r));
+            return;
+          }
+          await applyVoiceCommand(await r.json());
+        } catch (err) {
+          setVoiceStatus("Upload request failed: " + err.message);
+        }
       });
       document.getElementById("btn-demo-voice").addEventListener("click", async () => {
         setVoiceStatus("Running full offline Piper TTS -> local STT -> Arena verdict round-trip...");
-        const r = await fetch("/api/voice/demo-roundtrip", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            command_text: `Show ${state.layout.replace("_", " ")} with Jev gate and speak verdict`,
-            suite_id: state.rightId || state.leftId,
-          }),
-        });
-        const d = await r.json();
-        if (d.command && d.command.layout) state.layout = d.command.layout;
-        renderAll();
-        setVoiceStatus(
-          `Round-trip OK (${d.stt_backend}, ${d.stt_elapsed_sec}s): synthesized ${d.synthesized_wav_bytes}B WAV -> transcribed "${d.transcript}"`
-        );
-        await speakCurrentVerdict("jev", d.verdict_text);
+        try {
+          const r = await fetch("/api/voice/demo-roundtrip", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              command_text: `Show ${state.layout.replace("_", " ")} with Jev gate and speak verdict`,
+              suite_id: state.rightId || state.leftId,
+            }),
+          });
+          if (!r.ok) {
+            setVoiceStatus("Demo round-trip error: " + await extractErrorText(r));
+            return;
+          }
+          const d = await r.json();
+          if (d.command && d.command.layout) state.layout = d.command.layout;
+          renderAll();
+          setVoiceStatus(
+            `Round-trip OK (${d.stt_backend}, ${d.stt_elapsed_sec}s): synthesized ${d.synthesized_wav_bytes}B WAV -> transcribed "${d.transcript}"`
+          );
+          await speakCurrentVerdict("jev", d.verdict_text);
+        } catch (err) {
+          setVoiceStatus("Demo round-trip failed: " + err.message);
+        }
       });
     }
 

@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -57,14 +57,15 @@ def create_portal_app(receipt_total: str = "$48.50") -> FastAPI:
         return Response(content=receipt_png, media_type="image/png")
 
     @app.get("/portal/{layout}/{run_id}", response_class=HTMLResponse)
-    def serve_portal(layout: str, run_id: str) -> HTMLResponse:
+    def serve_portal(layout: str, run_id: str, request: Request) -> HTMLResponse:
         if layout not in VALID_LAYOUTS:
             raise HTTPException(status_code=404, detail=f"Unknown layout: {layout}")
         typed_layout: LayoutMode = layout  # type: ignore[assignment]
         with lock:
             if run_id not in sessions or sessions[run_id].layout != typed_layout:
                 sessions[run_id] = SessionState(run_id=run_id, layout=typed_layout)
-        return HTMLResponse(content=render_portal_html(typed_layout, run_id))
+        root_path = str(request.scope.get("root_path", "") or "")
+        return HTMLResponse(content=render_portal_html(typed_layout, run_id, base_path=root_path))
 
     @app.post("/api/session/{run_id}/click")
     def log_click(run_id: str, payload: ClickPayload) -> dict[str, Any]:
