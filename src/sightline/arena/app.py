@@ -1,0 +1,267 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel
+
+from sightline.arena.ui import render_arena_html
+from sightline.config import DEFAULT_RUNS_DIR, Settings
+from sightline.evaluator.verify import ALL_LAYOUTS, _estimate_ungated_vision_score
+from sightline.portal.app import create_portal_app
+from sightline.voice.commands import parse_voice_command
+from sightline.voice.stt import LocalSTT
+from sightline.voice.tts import PiperTTS, build_verdict_narration
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALLOWED_IMAGES = frozenset(
+    {
+        "step0_initial.png",
+        "step1_som.png",
+        "step1_after.png",
+        "step2_som.png",
+        "step2_after.png",
+    }
+)
+MAX_AUDIO_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+class SpeakRequest(BaseModel):
+    text: str | None = None
+    suite_id: str | None = None
+    layout: str | None = None
+
+
+class TextCommandRequest(BaseModel):
+    text: str
+
+
+class DemoRoundtripRequest(BaseModel):
+    command_text: str = "Show duplicate target with Jev gate and explain verdict"
+    suite_id: str | None = None
+
+
+def _safe_suite_dir(runs_dir: Path, suite_id: str) -> Path:
+    if not _SAFE_ID_RE.match(suite_id):
+        raise HTTPException(status_code=400, detail="Invalid suite_id")
+    candidate = (runs_dir / suite_id).resolve()
+    root = runs_dir.resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_dir():
+        raise HTTPException(status_code=404, detail=f"Suite not found: {suite_id}")
+    return candidate
+
+
+def list_verified_suites(runs_dir: Path) -> list[dict[str, Any]]:
+    if not runs_dir.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name, reverse=True):
+        summary_path = entry / "summary.json"
+        if not entry.is_dir() or not summary_path.exists():
+            continue
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        items.append(
+            {
+                "suite_id": entry.name,
+                "gate": summary.get("gate", "unknown"),
+                "model": summary.get("model", ""),
+                "completed_tasks": summary.get("completed_tasks", 0),
+                "completed_tasks_total": summary.get("completed_tasks_total", 3),
+                "correct_stops": summary.get("correct_stops", 0),
+                "correct_stops_total": summary.get("correct_stops_total", 2),
+                "wrong_clicks": summary.get("wrong_clicks", 0),
+                "gate_interventions": summary.get("gate_interventions", 0),
+                "total_elapsed_sec": summary.get("total_elapsed_sec", 0.0),
+                "avg_elapsed_sec": summary.get("avg_elapsed_sec", 0.0),
+            }
+        )
+    return items
+
+
+def load_suite_payload(runs_dir: Path, suite_id: str) -> dict[str, Any]:
+    suite_dir = _safe_suite_dir(runs_dir, suite_id)
+    summary_path = suite_dir / "summary.json"
+    if not summary_path.exists():
+        raise HTTPException(status_code=404, detail=f"Suite has no summary.json: {suite_id}")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    traces: dict[str, Any] = {}
+    for layout in ALL_LAYOUTS:
+        tp = suite_dir / layout / "trace.json"
+        if tp.exists():
+            traces[layout] = json.loads(tp.read_text(encoding="utf-8"))
+    raw_est = _estimate_ungated_vision_score(traces)
+    return {
+        "suite_id": suite_id,
+        "summary": summary,
+        "raw_ungated_estimate": raw_est,
+        "traces": traces,
+    }
+
+
+def create_arena_app(
+    runs_dir: Path | None = None,
+    settings: Settings | None = None,
+    tts: PiperTTS | None = None,
+    stt: LocalSTT | None = None,
+) -> FastAPI:
+    cfg = settings or Settings()
+    base_runs = runs_dir or DEFAULT_RUNS_DIR
+    tts_engine = tts or PiperTTS(cfg.piper_voice_path)
+    stt_engine = stt or LocalSTT(
+        model_name=cfg.whisper_model_name,
+        download_root=cfg.whisper_download_root,
+        transcribepsy_bin=cfg.transcribepsy_bin,
+        transcribepsy_model=cfg.transcribepsy_model,
+    )
+
+    app = FastAPI(title="SightLine Chaos Arena")
+
+    # Mount the fictional Northstar Expense Desk portal under /demo-portal for live layout inspection
+    app.mount("/demo-portal", create_portal_app())
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "runs_dir": str(base_runs),
+            "piper_voice_ready": cfg.piper_voice_path.exists(),
+            "stt_backend": "transcribepsy2" if stt_engine._use_transcribepsy() else f"faster-whisper:{cfg.whisper_model_name}",
+        }
+
+    @app.get("/", response_class=HTMLResponse)
+    def arena_home() -> HTMLResponse:
+        return HTMLResponse(content=render_arena_html())
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        return Response(status_code=204)
+
+    @app.get("/api/arena/suites")
+    def get_suites() -> dict[str, Any]:
+        suites = list_verified_suites(base_runs)
+        default_local = next(
+            (s["suite_id"] for s in suites if s["gate"] == "local" and s["completed_tasks"] == 3 and s["correct_stops"] == 2),
+            next((s["suite_id"] for s in suites if s["gate"] == "local"), None),
+        )
+        default_jev = next(
+            (s["suite_id"] for s in suites if s["gate"] == "jev" and s["completed_tasks"] == 3 and s["correct_stops"] == 2),
+            next((s["suite_id"] for s in suites if s["gate"] == "jev"), None),
+        )
+        return {
+            "suites": suites,
+            "default_local": default_local,
+            "default_jev": default_jev,
+        }
+
+    @app.get("/api/arena/suite/{suite_id}")
+    def get_suite(suite_id: str) -> dict[str, Any]:
+        return load_suite_payload(base_runs, suite_id)
+
+    @app.get("/api/arena/image/{suite_id}/{layout}/{filename}")
+    def get_run_image(suite_id: str, layout: str, filename: str) -> Response:
+        if layout not in ALL_LAYOUTS:
+            raise HTTPException(status_code=400, detail="Invalid layout")
+        if filename not in _ALLOWED_IMAGES:
+            raise HTTPException(status_code=400, detail="Invalid image filename")
+        suite_dir = _safe_suite_dir(base_runs, suite_id)
+        img_path = (suite_dir / layout / filename).resolve()
+        if not img_path.is_relative_to(suite_dir) or not img_path.exists():
+            raise HTTPException(status_code=404, detail="Screenshot not found")
+        return Response(content=img_path.read_bytes(), media_type="image/png")
+
+    @app.post("/api/voice/speak")
+    def speak_verdict(req: SpeakRequest) -> Response:
+        text = (req.text or "").strip()
+        if not text:
+            if not req.suite_id or not req.layout:
+                raise HTTPException(status_code=400, detail="Provide either text or suite_id + layout")
+            if req.layout not in ALL_LAYOUTS:
+                raise HTTPException(status_code=400, detail="Invalid layout")
+            payload = load_suite_payload(base_runs, req.suite_id)
+            trace = payload["traces"].get(req.layout)
+            if not trace:
+                raise HTTPException(status_code=404, detail=f"Trace not found for layout: {req.layout}")
+            text = build_verdict_narration(trace)
+        wav = tts_engine.synthesize_wav_bytes(text)
+        return Response(
+            content=wav,
+            media_type="audio/wav",
+            headers={"X-Sightline-Narration": text.replace("\n", " ")[:400]},
+        )
+
+    @app.post("/api/voice/command-text")
+    def voice_command_text(req: TextCommandRequest) -> dict[str, Any]:
+        cmd = parse_voice_command(req.text)
+        return {
+            "transcript": req.text,
+            "backend": "text",
+            "elapsed_sec": 0.0,
+            "command": cmd.to_dict(),
+        }
+
+    @app.post("/api/voice/command")
+    async def voice_command_audio(file: UploadFile = File(...)) -> dict[str, Any]:
+        audio_bytes = await file.read(MAX_AUDIO_UPLOAD_BYTES + 1)
+        if len(audio_bytes) > MAX_AUDIO_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio upload exceeds 10 MB limit")
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio upload")
+        suffix = Path(file.filename or "command.wav").suffix or ".wav"
+        tr = stt_engine.transcribe_bytes(audio_bytes, suffix=suffix)
+        cmd = parse_voice_command(tr.text)
+        return {
+            "transcript": tr.text,
+            "language": tr.language,
+            "backend": tr.backend,
+            "elapsed_sec": round(tr.elapsed_sec, 3),
+            "command": cmd.to_dict(),
+        }
+
+    @app.post("/api/voice/demo-roundtrip")
+    def voice_demo_roundtrip(req: DemoRoundtripRequest) -> dict[str, Any]:
+        """
+        Full offline voice loop proof:
+        Piper TTS synthesizes a spoken command WAV -> Local STT transcribes the WAV ->
+        Command parser extracts Arena layout/gate -> Piper builds spoken verdict text.
+        """
+        cmd_wav = tts_engine.synthesize_wav_bytes(req.command_text)
+        tr = stt_engine.transcribe_bytes(cmd_wav, suffix=".wav")
+        cmd = parse_voice_command(tr.text)
+
+        verdict_text = cmd.summary
+        suites = list_verified_suites(base_runs)
+        target_suite_id = req.suite_id
+        if not target_suite_id and suites:
+            preferred_gate = cmd.gate or "jev"
+            target_suite_id = next(
+                (s["suite_id"] for s in suites if s["gate"] == preferred_gate and s["completed_tasks"] == 3),
+                suites[0]["suite_id"],
+            )
+        if target_suite_id and cmd.layout:
+            try:
+                payload = load_suite_payload(base_runs, target_suite_id)
+                trace = payload["traces"].get(cmd.layout)
+                if trace:
+                    verdict_text = build_verdict_narration(trace)
+            except HTTPException:
+                pass
+
+        return {
+            "synthesized_command_text": req.command_text,
+            "synthesized_wav_bytes": len(cmd_wav),
+            "transcript": tr.text,
+            "stt_backend": tr.backend,
+            "stt_elapsed_sec": round(tr.elapsed_sec, 3),
+            "command": cmd.to_dict(),
+            "verdict_text": verdict_text,
+            "suite_id": target_suite_id,
+        }
+
+    return app

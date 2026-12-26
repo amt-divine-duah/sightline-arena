@@ -12,6 +12,7 @@ import httpx
 import uvicorn
 
 from sightline.agent.runner import PureVisionAgent
+from sightline.arena.app import create_arena_app, list_verified_suites, load_suite_payload
 from sightline.config import DEFAULT_RUNS_DIR, PROJECT_ROOT, Settings
 from sightline.evaluator.verify import ALL_LAYOUTS, render_comparison_markdown, verify_suite
 from sightline.gates.base import SafetyGate
@@ -20,6 +21,9 @@ from sightline.gates.local_gate import LocalSafetyGate
 from sightline.portal.app import create_portal_app
 from sightline.portal.templates import LayoutMode
 from sightline.vision.client import LlamaServerManager, VisionPsyClient
+from sightline.voice.commands import parse_voice_command
+from sightline.voice.stt import LocalSTT
+from sightline.voice.tts import PiperTTS, build_verdict_narration
 
 
 def _start_portal_in_thread(host: str, port: int) -> tuple[uvicorn.Server, threading.Thread]:
@@ -128,6 +132,62 @@ def cmd_compare(args: argparse.Namespace) -> None:
     print(f"[sightline] Wrote side-by-side comparison report to {output_path}")
 
 
+def cmd_arena(args: argparse.Namespace) -> None:
+    settings = Settings()
+    app = create_arena_app(runs_dir=Path(args.runs_dir), settings=settings)
+    host = args.host or settings.arena_host
+    port = args.port or settings.arena_port
+    print(f"[sightline] Starting Live Chaos Arena at http://{host}:{port}")
+    uvicorn.run(app, host=host, port=port)
+
+
+def cmd_voice_demo(args: argparse.Namespace) -> None:
+    settings = Settings()
+    tts = PiperTTS(settings.piper_voice_path)
+    stt = LocalSTT(
+        model_name=settings.whisper_model_name,
+        download_root=settings.whisper_download_root,
+        transcribepsy_bin=settings.transcribepsy_bin,
+        transcribepsy_model=settings.transcribepsy_model,
+    )
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd_wav_path = out_dir / "spoken_command.wav"
+    tts.synthesize_to_file(args.command_text, cmd_wav_path)
+    tr = stt.transcribe_file(cmd_wav_path)
+    cmd = parse_voice_command(tr.text)
+
+    verdict_text = cmd.summary
+    suites = list_verified_suites(DEFAULT_RUNS_DIR)
+    if suites and cmd.layout:
+        preferred = cmd.gate or "jev"
+        sid = next(
+            (s["suite_id"] for s in suites if s["gate"] == preferred and s["completed_tasks"] == 3),
+            suites[0]["suite_id"],
+        )
+        payload = load_suite_payload(DEFAULT_RUNS_DIR, sid)
+        trace = payload["traces"].get(cmd.layout)
+        if trace:
+            verdict_text = build_verdict_narration(trace)
+
+    verdict_wav_path = out_dir / "spoken_verdict.wav"
+    tts.synthesize_to_file(verdict_text, verdict_wav_path)
+    print(
+        json.dumps(
+            {
+                "input_command_text": args.command_text,
+                "command_wav": str(cmd_wav_path),
+                "transcript": tr.to_dict(),
+                "parsed_command": cmd.to_dict(),
+                "verdict_text": verdict_text,
+                "verdict_wav": str(verdict_wav_path),
+            },
+            indent=2,
+        )
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="sightline", description="SightLine Arena Track 2 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -150,6 +210,20 @@ def main() -> None:
     p_cmp.add_argument("--output", default=str(PROJECT_ROOT / "RESULTS.md"))
     p_cmp.add_argument("--assets-prefix", default="assets/results")
     p_cmp.set_defaults(func=cmd_compare)
+
+    p_arena = sub.add_parser("arena", help="Launch Live Chaos Arena web UI with voice loop")
+    p_arena.add_argument("--host", default="127.0.0.1")
+    p_arena.add_argument("--port", type=int, default=8096)
+    p_arena.add_argument("--runs-dir", default=str(DEFAULT_RUNS_DIR))
+    p_arena.set_defaults(func=cmd_arena)
+
+    p_vdemo = sub.add_parser("voice-demo", help="Run offline Piper TTS -> local STT -> verdict TTS round-trip")
+    p_vdemo.add_argument(
+        "--command-text",
+        default="Show duplicate target with Jev gate and explain verdict",
+    )
+    p_vdemo.add_argument("--out-dir", default=str(DEFAULT_RUNS_DIR / "voice-demo"))
+    p_vdemo.set_defaults(func=cmd_voice_demo)
 
     args = parser.parse_args()
     args.func(args)

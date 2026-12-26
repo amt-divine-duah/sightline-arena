@@ -55,3 +55,30 @@ class Settings:
     )
     viewport_width: int = 1280
     viewport_height: int = 800
+    piper_voice_path: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get(
+                "SIGHTLINE_PIPER_VOICE",
+                str(DEFAULT_MODELS_DIR / "voice" / "en_US-lessac-medium.onnx"),
+            )
+        )
+    )
+    whisper_model_name: str = field(
+        default_factory=lambda: os.environ.get("SIGHTLINE_WHISPER_MODEL", "base.en")
+    )
+    whisper_download_root: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get(
+                "SIGHTLINE_WHISPER_DIR",
+                str(DEFAULT_MODELS_DIR / "voice" / "whisper"),
+            )
+        )
+    )
+    transcribepsy_bin: str | None = field(
+        default_factory=lambda: os.environ.get("SIGHTLINE_TRANSCRIBEPSY_BIN") or None
+    )
+    transcribepsy_model: str | None = field(
+        default_factory=lambda: os.environ.get("SIGHTLINE_TRANSCRIBEPSY_MODEL") or None
+    )
+    arena_host: str = "127.0.0.1"
+    arena_port: int = 8096

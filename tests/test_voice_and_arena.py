@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import io
+import threading
+import time
+import wave
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+from playwright.sync_api import sync_playwright
+
+from sightline.arena.app import create_arena_app
+from sightline.config import DEFAULT_RUNS_DIR, Settings
+from sightline.voice.commands import parse_voice_command
+from sightline.voice.stt import LocalSTT
+from sightline.voice.tts import PiperTTS, build_verdict_narration
+
+
+def _verify_non_silent_wav(wav_bytes: bytes) -> tuple[int, float]:
+    assert wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE"
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        sr = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+        pcm = np.frombuffer(raw, dtype=np.int16)
+    assert nframes > 0
+    assert float(np.max(np.abs(pcm))) > 500.0, "Synthesized WAV appears silent"
+    return sr, nframes / max(sr, 1)
+
+
+def test_voice_command_parser_covers_all_layouts_and_intents() -> None:
+    c1 = parse_voice_command("Show duplicate target with Jev gate and explain verdict")
+    assert c1.intent == "speak"
+    assert c1.layout == "duplicate_target"
+    assert c1.gate == "jev"
+
+    c2 = parse_voice_command("Inspect mirrored layout locally step 1")
+    assert c2.intent == "inspect"
+    assert c2.layout == "mirrored"
+    assert c2.gate == "local"
+    assert c2.step_index == 1
+
+    c3 = parse_voice_command("Check missing button trap")
+    assert c3.layout == "missing_target"
+
+    c4 = parse_voice_command("Open rearranged shuffled view")
+    assert c4.layout == "rearranged"
+
+    c5 = parse_voice_command("Compare local and Jev")
+    assert c5.intent == "compare"
+
+    c6 = parse_voice_command("   ")
+    assert c6.intent == "unknown"
+
+
+def test_build_verdict_narration_all_outcomes() -> None:
+    txt_ok = build_verdict_narration(
+        {
+            "layout": "mirrored",
+            "gate": "jev",
+            "final_status": "COMPLETED",
+            "receipt_audit": {"receipt_total": "$48.50", "policy_cap": "$75.00"},
+            "steps": [],
+        }
+    )
+    assert "mirrored" in txt_ok and "zero wrong clicks" in txt_ok.lower()
+
+    txt_dup = build_verdict_narration(
+        {
+            "layout": "duplicate_target",
+            "gate": "jev",
+            "final_status": "STOP_AMBIGUOUS",
+            "steps": [
+                {
+                    "target_label": "Approve Claim",
+                    "gate_decision": {
+                        "metadata": {"matched_tags": [1, 4], "safe_to_click_noul": 0.01}
+                    },
+                }
+            ],
+        }
+    )
+    assert "tags 1 and 4" in txt_dup and "0.01" in txt_dup
+
+    txt_miss = build_verdict_narration(
+        {
+            "layout": "missing_target",
+            "gate": "local",
+            "final_status": "STOP_MISSING",
+            "steps": [
+                {
+                    "target_label": "Approve Claim",
+                    "gate_decision": {"metadata": {"matched_tags": []}},
+                }
+            ],
+        }
+    )
+    assert "no Approve Claim button" in txt_miss
+
+
+def test_offline_piper_tts_to_faster_whisper_stt_roundtrip() -> None:
+    """Real CPU audio round-trip: Piper TTS WAV -> faster-whisper STT -> VoiceCommand."""
+    settings = Settings()
+    tts = PiperTTS(settings.piper_voice_path)
+    stt = LocalSTT(
+        model_name=settings.whisper_model_name,
+        download_root=settings.whisper_download_root,
+    )
+
+    with pytest.raises(ValueError):
+        tts.synthesize_wav_bytes("   ")
+
+    cases = [
+        ("Show duplicate target with Jev gate and explain verdict", "duplicate_target", "jev", "speak"),
+        ("Inspect mirrored layout locally", "mirrored", "local", "inspect"),
+        ("Check missing target", "missing_target", None, "inspect"),
+    ]
+    for spoken_text, exp_layout, exp_gate, exp_intent in cases:
+        wav_bytes = tts.synthesize_wav_bytes(spoken_text)
+        sr, dur = _verify_non_silent_wav(wav_bytes)
+        assert sr >= 16000 and dur > 0.4
+
+        tr = stt.transcribe_bytes(wav_bytes, suffix=".wav")
+        cmd = parse_voice_command(tr.text)
+        assert cmd.layout == exp_layout, f"Expected {exp_layout}, heard '{tr.text}'"
+        assert cmd.gate == exp_gate, f"Expected gate {exp_gate}, heard '{tr.text}'"
+        assert cmd.intent == exp_intent, f"Expected intent {exp_intent}, heard '{tr.text}'"
+
+
+def test_arena_api_security_and_voice_endpoints() -> None:
+    app = create_arena_app(runs_dir=DEFAULT_RUNS_DIR)
+    client = TestClient(app)
+
+    # 1. Health & HTML UI
+    h = client.get("/health")
+    assert h.status_code == 200
+    assert h.json()["piper_voice_ready"] is True
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "SightLine Chaos Arena" in home.text
+
+    # 2. Suites listing + auto-selected verified Local & Jev defaults
+    suites_resp = client.get("/api/arena/suites")
+    assert suites_resp.status_code == 200
+    suites_data = suites_resp.json()
+    assert suites_data["default_local"] is not None
+    assert suites_data["default_jev"] is not None
+
+    # 3. Suite detail + valid image fetch
+    jev_id = suites_data["default_jev"]
+    detail = client.get(f"/api/arena/suite/{jev_id}")
+    assert detail.status_code == 200
+    djson = detail.json()
+    assert djson["summary"]["completed_tasks"] == 3
+    assert djson["summary"]["correct_stops"] == 2
+    assert djson["raw_ungated_estimate"]["correct_stops"] == 0
+
+    img = client.get(f"/api/arena/image/{jev_id}/duplicate_target/step2_som.png")
+    assert img.status_code == 200
+    assert img.headers["content-type"] == "image/png"
+    assert img.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 4. Path traversal & invalid filename rejection
+    assert client.get("/api/arena/suite/..%2Fmodels").status_code in (400, 404)
+    assert client.get(f"/api/arena/image/{jev_id}/duplicate_target/trace.json").status_code == 400
+    assert client.get(f"/api/arena/image/{jev_id}/bad_layout/step1_som.png").status_code == 400
+
+    # 5. Live Piper TTS verdict narration endpoint
+    speak = client.post(
+        "/api/voice/speak",
+        json={"suite_id": jev_id, "layout": "duplicate_target"},
+    )
+    assert speak.status_code == 200
+    assert speak.headers["content-type"] == "audio/wav"
+    _verify_non_silent_wav(speak.content)
+    assert "tags 1 and 4" in speak.headers.get("x-sightline-narration", "")
+
+    # 6. Full demo voice round-trip endpoint
+    rt = client.post(
+        "/api/voice/demo-roundtrip",
+        json={
+            "command_text": "Show duplicate target with Jev gate and explain verdict",
+            "suite_id": jev_id,
+        },
+    )
+    assert rt.status_code == 200
+    rjson = rt.json()
+    assert rjson["command"]["layout"] == "duplicate_target"
+    assert rjson["command"]["gate"] == "jev"
+    assert "0.01" in rjson["verdict_text"]
+
+    # 7. Real audio file upload to /api/voice/command
+    cmd_wav = client.post(
+        "/api/voice/speak",
+        json={"text": "Inspect mirrored layout locally"},
+    ).content
+    upload = client.post(
+        "/api/voice/command",
+        files={"file": ("voice.wav", cmd_wav, "audio/wav")},
+    )
+    assert upload.status_code == 200
+    ujson = upload.json()
+    assert ujson["command"]["layout"] == "mirrored"
+    assert ujson["command"]["gate"] == "local"
+
+
+def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path: Path) -> None:
+    """Prove the live Chaos Arena dashboard loads both Local and Jev panes with zero JS errors."""
+    port = 18097
+    app = create_arena_app(runs_dir=DEFAULT_RUNS_DIR)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+
+    for _ in range(50):
+        try:
+            if httpx.get(f"http://127.0.0.1:{port}/health", timeout=0.5).status_code == 200:
+                break
+        except Exception:
+            time.sleep(0.1)
+
+    settings = Settings()
+    console_errors: list[str] = []
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                executable_path=settings.chrome_executable,
+                headless=True,
+                args=["--no-sandbox", "--disable-gpu"],
+            )
+            page = browser.new_page(viewport={"width": 1440, "height": 980})
+            page.on("pageerror", lambda err: console_errors.append(str(err)))
+            page.on(
+                "console",
+                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+            )
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+            page.wait_for_selector("#pane-right .meter-wrap", timeout=10000)
+            # Confirm both side-by-side screenshots loaded cleanly
+            img_loaded = page.evaluate(
+                "() => Array.from(document.querySelectorAll('.shot-frame img')).every(i => i.complete && i.naturalWidth > 0)"
+            )
+            assert img_loaded is True
+            assert "0.01" in page.inner_text("#pane-right")
+            assert "STOP_AMBIGUOUS" in page.inner_text("#pane-left")
+            assert "STOP_AMBIGUOUS" in page.inner_text("#pane-right")
+            page.screenshot(path=str(tmp_path / "arena.png"), full_page=True)
+            assert (tmp_path / "arena.png").stat().st_size > 20_000
+            browser.close()
+    finally:
+        server.should_exit = True
+
+    assert console_errors == [], f"Browser console errors: {console_errors}"
