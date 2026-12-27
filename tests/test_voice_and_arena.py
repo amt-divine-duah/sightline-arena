@@ -243,12 +243,24 @@ def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path:
             page.wait_for_selector("#pane-right .meter-wrap", timeout=10000)
             # Confirm both side-by-side screenshots loaded cleanly
             img_loaded = page.evaluate(
-                "() => Array.from(document.querySelectorAll('.shot-frame img')).every(i => i.complete && i.naturalWidth > 0)"
+                "() => Array.from(document.querySelectorAll('.shot-button img')).every(i => i.complete && i.naturalWidth > 0)"
             )
             assert img_loaded is True
-            assert "0.01" in page.inner_text("#pane-right")
-            assert "STOP_AMBIGUOUS" in page.inner_text("#pane-left")
-            assert "STOP_AMBIGUOUS" in page.inner_text("#pane-right")
+            assert "1%" in page.inner_text("#pane-right")
+            assert "Stopped (Duplicate)" in page.inner_text("#pane-left")
+            assert "Stopped (Duplicate)" in page.inner_text("#pane-right")
+
+            # Verify URL deep linking restores exact state
+            page.goto(f"http://127.0.0.1:{port}/?layout=mirrored&step=2&view=after", wait_until="networkidle")
+            page.wait_for_selector("#pane-left .shot-button img", timeout=5000)
+            assert "step2_after.png" in (page.get_attribute("#pane-left .shot-button img", "src") or "")
+
+            # Verify click-to-zoom lightbox opens and closes cleanly
+            page.click("#pane-left .shot-button")
+            assert page.evaluate("() => document.getElementById('zoom-dialog').open") is True
+            page.click("#btn-close-zoom")
+            assert page.evaluate("() => document.getElementById('zoom-dialog').open") is False
+
             page.screenshot(path=str(tmp_path / "arena.png"), full_page=True)
             assert (tmp_path / "arena.png").stat().st_size > 20_000
             browser.close()

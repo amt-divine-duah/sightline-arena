@@ -1,18 +1,34 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import httpx
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
+from sightline.agent.runner import PureVisionAgent
 from sightline.arena.ui import render_arena_html
 from sightline.config import DEFAULT_RUNS_DIR, Settings
-from sightline.evaluator.verify import ALL_LAYOUTS, _estimate_ungated_vision_score
+from sightline.evaluator.verify import (
+    ALL_LAYOUTS,
+    _estimate_ungated_vision_score,
+    evaluate_run,
+)
+from sightline.gates.base import SafetyGate
+from sightline.gates.jev_gate import JevSafetyGate
+from sightline.gates.local_gate import LocalSafetyGate
 from sightline.portal.app import create_portal_app
+from sightline.portal.templates import LayoutMode
+from sightline.vision.client import LlamaServerManager, VisionPsyClient
 from sightline.voice.commands import parse_voice_command
 from sightline.voice.stt import LocalSTT
 from sightline.voice.tts import PiperTTS, build_verdict_narration
@@ -43,6 +59,11 @@ class TextCommandRequest(BaseModel):
 class DemoRoundtripRequest(BaseModel):
     command_text: str = "Show duplicate target with Jev gate and explain verdict"
     suite_id: str | None = None
+
+
+class LiveRunRequest(BaseModel):
+    layout: str = "duplicate_target"
+    gate: str = "local"
 
 
 def _safe_suite_dir(runs_dir: Path, suite_id: str) -> Path:
@@ -121,6 +142,10 @@ def create_arena_app(
         transcribepsy_model=cfg.transcribepsy_model,
     )
 
+    live_lock = threading.Lock()
+    live_jobs: dict[str, dict[str, Any]] = {}
+    active_job_id: list[str | None] = [None]
+
     app = FastAPI(title="SightLine Chaos Arena")
 
     # Mount the fictional Northstar Expense Desk portal under /demo-portal for live layout inspection
@@ -133,6 +158,7 @@ def create_arena_app(
             "runs_dir": str(base_runs),
             "piper_voice_ready": cfg.piper_voice_path.exists(),
             "stt_backend": "transcribepsy2" if stt_engine._use_transcribepsy() else f"faster-whisper:{cfg.whisper_model_name}",
+            "jev_key_configured": bool(os.environ.get("OPENROUTER_API_KEY") or cfg.openrouter_api_key),
         }
 
     @app.get("/", response_class=HTMLResponse)
@@ -158,6 +184,7 @@ def create_arena_app(
             "suites": suites,
             "default_local": default_local,
             "default_jev": default_jev,
+            "jev_key_configured": bool(os.environ.get("OPENROUTER_API_KEY") or cfg.openrouter_api_key),
         }
 
     @app.get("/api/arena/suite/{suite_id}")
@@ -175,6 +202,116 @@ def create_arena_app(
         if not img_path.is_relative_to(suite_dir) or not img_path.exists():
             raise HTTPException(status_code=404, detail="Screenshot not found")
         return Response(content=img_path.read_bytes(), media_type="image/png")
+
+    @app.post("/api/arena/run-live")
+    def start_live_run(req: LiveRunRequest, request: Request) -> dict[str, Any]:
+        if req.layout not in ALL_LAYOUTS:
+            raise HTTPException(status_code=400, detail=f"Invalid layout: {req.layout}")
+        if req.gate not in ("local", "jev"):
+            raise HTTPException(status_code=400, detail=f"Invalid gate: {req.gate}")
+
+        gate_obj: SafetyGate
+        if req.gate == "jev":
+            api_key = os.environ.get("OPENROUTER_API_KEY") or cfg.openrouter_api_key
+            if not api_key:
+                raise HTTPException(
+                    status_code=400,
+                    detail="OPENROUTER_API_KEY is not set in this server environment. Switch to Offline Local Gate or restart with OPENROUTER_API_KEY.",
+                )
+            gate_obj = JevSafetyGate(api_key=api_key, model=cfg.jev_model)
+        else:
+            gate_obj = LocalSafetyGate()
+
+        with live_lock:
+            if active_job_id[0] is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A live AI test is already running on CPU. Wait for it to finish before starting another.",
+                )
+            job_id = f"live-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+            active_job_id[0] = job_id
+            live_jobs[job_id] = {
+                "job_id": job_id,
+                "suite_id": job_id,
+                "layout": req.layout,
+                "gate": req.gate,
+                "status": "running",
+                "phase": "Starting local VisionPsy2-850M server…",
+                "started_at": time.time(),
+                "elapsed_sec": 0.0,
+                "trace": None,
+                "evaluation": None,
+                "verdict_text": None,
+                "error": None,
+            }
+
+        portal_base = str(request.base_url).rstrip("/") + "/demo-portal"
+        typed_layout: LayoutMode = req.layout  # type: ignore[assignment]
+
+        def _worker() -> None:
+            llama_mgr = LlamaServerManager(cfg)
+            t0 = time.perf_counter()
+            try:
+                llama_mgr.ensure_running()
+                with live_lock:
+                    live_jobs[job_id]["phase"] = (
+                        f"VisionPsy2-850M is inspecting screenshots on '{req.layout}' (~70s on CPU)…"
+                    )
+                vision_client = VisionPsyClient(cfg)
+                agent = PureVisionAgent(cfg, vision_client, gate_obj)
+                out_dir = base_runs / job_id / req.layout
+                trace = agent.run_layout(
+                    portal_base_url=portal_base,
+                    layout=typed_layout,
+                    run_id=job_id,
+                    output_dir=out_dir,
+                )
+                with httpx.Client(timeout=10.0) as client:
+                    st_resp = client.get(f"{portal_base}/api/session/{job_id}/state")
+                    st_resp.raise_for_status()
+                    portal_state = st_resp.json()
+                ev = evaluate_run(req.layout, trace, portal_state)
+                narration = build_verdict_narration(trace)
+                with live_lock:
+                    live_jobs[job_id].update(
+                        {
+                            "status": "completed",
+                            "phase": "Done",
+                            "elapsed_sec": round(time.perf_counter() - t0, 2),
+                            "trace": trace,
+                            "evaluation": ev,
+                            "verdict_text": narration,
+                        }
+                    )
+            except Exception as exc:
+                with live_lock:
+                    live_jobs[job_id].update(
+                        {
+                            "status": "failed",
+                            "phase": "Failed",
+                            "elapsed_sec": round(time.perf_counter() - t0, 2),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+            finally:
+                llama_mgr.stop()
+                with live_lock:
+                    if active_job_id[0] == job_id:
+                        active_job_id[0] = None
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"job_id": job_id, "status": "running", "layout": req.layout, "gate": req.gate}
+
+    @app.get("/api/arena/live-status/{job_id}")
+    def get_live_status(job_id: str) -> dict[str, Any]:
+        with live_lock:
+            job = live_jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail=f"Live job not found: {job_id}")
+            payload = dict(job)
+            if payload["status"] == "running":
+                payload["elapsed_sec"] = round(time.time() - payload["started_at"], 1)
+            return payload
 
     @app.post("/api/voice/speak")
     def speak_verdict(req: SpeakRequest) -> Response:
