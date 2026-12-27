@@ -1314,6 +1314,7 @@ def render_arena_html() -> str:
 
       panel.classList.add("visible");
       btn.disabled = true;
+      btn.textContent = "Running Live Test…";
       titleEl.textContent = `Running Live AI Test on “${state.layout}” (${gate} gate)…`;
       bodyEl.textContent = "Launching local VisionPsy2-850M server and headless Chrome…";
 
@@ -1327,6 +1328,7 @@ def render_arena_html() -> str:
           titleEl.textContent = "Could Not Start Live Test";
           bodyEl.textContent = await extractErrorText(res);
           btn.disabled = false;
+          btn.textContent = "Run Live AI Test";
           return;
         }
         const { job_id } = await res.json();
@@ -1344,6 +1346,8 @@ def render_arena_html() -> str:
             clearInterval(state.livePollTimer);
             state.livePollTimer = null;
             btn.disabled = false;
+            btn.textContent = "Run Live AI Test";
+            panel.classList.add("visible");
 
             if (job.status === "failed") {
               titleEl.textContent = "Live Test Failed";
@@ -1357,16 +1361,22 @@ def render_arena_html() -> str:
             const shot = lastStep ? (lastStep.after_image || lastStep.som_image) : "step0_initial.png";
             const imgUrl = `/api/arena/image/${encodeURIComponent(job.suite_id)}/${encodeURIComponent(job.layout)}/${encodeURIComponent(shot)}`;
             const passText = ev.passed ? "PASSED" : "FAILED";
+            const zoomTitle = `Live Run · ${job.layout} · ${shot}`;
             titleEl.textContent = `Live Test ${passText} · ${friendlyActionLabel(ev.actual_status)} (${numFmt1.format(job.elapsed_sec)}s)`;
             bodyEl.innerHTML = `
               <div class="live-result-grid">
-                <img src="${imgUrl}" width="1280" height="800" style="width:100%;height:auto;border-radius:8px;border:1px solid #26354f;" alt="Live run final screenshot" />
+                <button type="button" class="shot-button" id="live-zoom-btn" aria-label="Zoom live run screenshot">
+                  <img src="${imgUrl}" width="1280" height="800" alt="Live run final screenshot" />
+                  <span class="zoom-hint" aria-hidden="true">Click to Zoom</span>
+                </button>
                 <div style="display:flex;flex-direction:column;gap:8px;">
                   <div class="reason-line"><strong>Result:</strong> ${escapeHtml(passText)} · Portal status: <code>${escapeHtml(ev.portal_status)}</code> · Wrong clicks: <strong>${ev.wrong_clicks}</strong></div>
                   <div class="reason-line"><strong>Spoken Verdict:</strong> ${escapeHtml(job.verdict_text || "")}</div>
                 </div>
               </div>
             `;
+            const lz = document.getElementById("live-zoom-btn");
+            if (lz) lz.addEventListener("click", () => openLightbox(imgUrl, zoomTitle));
             if (job.verdict_text) {
               await speakCurrentVerdict(gate, job.verdict_text);
             }
@@ -1376,6 +1386,7 @@ def render_arena_html() -> str:
         titleEl.textContent = "Live Test Error";
         bodyEl.textContent = err.message;
         btn.disabled = false;
+        btn.textContent = "Run Live AI Test";
       }
     }
 

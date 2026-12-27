@@ -245,7 +245,14 @@ def create_arena_app(
                 "error": None,
             }
 
-        portal_base = str(request.base_url).rstrip("/") + "/demo-portal"
+        # Use the server's actual local listening socket so SSH port-forwarding
+        # (e.g. ssh -L 9000:127.0.0.1:8096) never breaks Playwright reaching /demo-portal
+        server_info = request.scope.get("server")
+        if server_info and len(server_info) >= 2 and server_info[0] not in ("testserver",):
+            bind_host = "127.0.0.1" if server_info[0] in ("0.0.0.0", "::", "") else server_info[0]
+            portal_base = f"http://{bind_host}:{server_info[1]}/demo-portal"
+        else:
+            portal_base = str(request.base_url).rstrip("/") + "/demo-portal"
         typed_layout: LayoutMode = req.layout  # type: ignore[assignment]
 
         def _worker() -> None:
@@ -298,6 +305,11 @@ def create_arena_app(
                 with live_lock:
                     if active_job_id[0] == job_id:
                         active_job_id[0] = None
+                    # Cap in-memory job history to prevent unbounded growth
+                    if len(live_jobs) > 25:
+                        for old_id in list(live_jobs.keys())[:-25]:
+                            if live_jobs[old_id].get("status") != "running":
+                                live_jobs.pop(old_id, None)
 
         threading.Thread(target=_worker, daemon=True).start()
         return {"job_id": job_id, "status": "running", "layout": req.layout, "gate": req.gate}

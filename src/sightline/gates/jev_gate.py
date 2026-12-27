@@ -126,15 +126,27 @@ class JevSafetyGate:
         last_err: Exception | None = None
         used_model = self.model
         for model_id in candidate_models:
-            try:
-                data = self._post_decision(model_id, state_text)
-                used_model = model_id
+            for attempt in range(2):
+                try:
+                    data = self._post_decision(model_id, state_text)
+                    used_model = model_id
+                    break
+                except httpx.HTTPStatusError as exc:
+                    last_err = exc
+                    if exc.response.status_code in (400, 404):
+                        break
+                    if exc.response.status_code in (429, 502, 503, 504) and attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    raise
+                except httpx.TimeoutException as exc:
+                    last_err = exc
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    raise
+            if data is not None:
                 break
-            except httpx.HTTPStatusError as exc:
-                last_err = exc
-                if exc.response.status_code in (400, 404):
-                    continue
-                raise
         if data is None:
             raise RuntimeError(f"OpenRouter Jev decisions call failed: {last_err}")
 

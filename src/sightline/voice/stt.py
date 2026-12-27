@@ -153,6 +153,13 @@ class LocalSTT:
             )
 
         waveform = _decode_audio_to_16k_float32(audio_path)
+        if waveform.size == 0:
+            return TranscriptResult(
+                text="",
+                language="en",
+                elapsed_sec=time.perf_counter() - t0,
+                backend=f"faster-whisper:{self.model_name}",
+            )
         model = self._get_whisper()
         with self._lock:
             segments, info = model.transcribe(

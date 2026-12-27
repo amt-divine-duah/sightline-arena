@@ -208,6 +208,34 @@ def test_arena_api_security_and_voice_endpoints() -> None:
     assert ujson["command"]["layout"] == "mirrored"
     assert ujson["command"]["gate"] == "local"
 
+    # 8. Corrupt non-audio upload returns clean 400 (never 500)
+    bad = client.post(
+        "/api/voice/command",
+        files={"file": ("bad.txt", b"not audio at all", "text/plain")},
+    )
+    assert bad.status_code == 400
+    assert "Unsupported or corrupted audio" in bad.json()["detail"]
+
+    # 9. Zero-frame WAV handled cleanly without crashing Whisper
+    zero_buf = io.BytesIO()
+    with wave.open(zero_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"")
+    zf = client.post(
+        "/api/voice/command",
+        files={"file": ("empty.wav", zero_buf.getvalue(), "audio/wav")},
+    )
+    assert zf.status_code == 200
+    assert zf.json()["transcript"] == ""
+    assert zf.json()["command"]["intent"] == "unknown"
+
+    # 10. Invalid live-run layout/gate rejected cleanly with 400
+    assert client.post("/api/arena/run-live", json={"layout": "bogus", "gate": "local"}).status_code == 400
+    assert client.post("/api/arena/run-live", json={"layout": "original", "gate": "bogus"}).status_code == 400
+    assert client.get("/api/arena/live-status/nonexistent").status_code == 404
+
 
 def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path: Path) -> None:
     """Prove the live Chaos Arena dashboard loads both Local and Jev panes with zero JS errors."""
