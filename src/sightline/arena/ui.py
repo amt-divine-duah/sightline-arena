@@ -509,9 +509,11 @@ def render_arena_html() -> str:
       flex-wrap: wrap;
       align-items: center;
       gap: 12px;
+      max-width: 100%;
     }
     .compare-pickers label {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 7px;
       font-size: 12px;
@@ -519,6 +521,8 @@ def render_arena_html() -> str:
       color: var(--muted);
       text-transform: uppercase;
       letter-spacing: 0.04em;
+      min-width: 0;
+      max-width: 100%;
     }
     .lora-strip {
       display: grid;
@@ -580,18 +584,20 @@ def render_arena_html() -> str:
     }
     .pane-head {
       display: flex;
+      flex-wrap: wrap;
       align-items: flex-start;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px 12px;
       border-bottom: 1px solid var(--border);
       padding-bottom: 11px;
     }
-    .pane-title-wrap { min-width: 0; }
+    .pane-title-wrap { flex: 1 1 220px; min-width: 0; }
     .pane-head h2 { font-size: 16px; font-weight: 700; color: #f8fafc; }
     .pane-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
 
     .verdict-pill {
       flex-shrink: 0;
+      max-width: 100%;
       padding: 4px 10px;
       border-radius: 999px;
       font-size: 12px;
@@ -750,6 +756,8 @@ def render_arena_html() -> str:
       border: 1px solid var(--border);
       background-color: var(--surface-2);
       color: var(--text);
+      min-width: 0;
+      max-width: 100%;
     }
 
     .adv-toolbar {
@@ -758,13 +766,17 @@ def render_arena_html() -> str:
       align-items: center;
       gap: 14px;
       margin-top: 10px;
+      max-width: 100%;
     }
     .adv-toolbar label {
       display: inline-flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
       font-size: 13px;
       color: var(--text-soft);
+      min-width: 0;
+      max-width: 100%;
     }
 
     /* Zoom Lightbox Dialog */
@@ -1468,7 +1480,7 @@ def render_arena_html() -> str:
       return raw || `HTTP ${res.status}`;
     }
 
-    async function speakCurrentVerdict(preferredGate = null, customText = null) {
+    async function speakCurrentVerdict(preferredGate = null, customText = null, statusPrefix = "") {
       const modeToSpeak = preferredGate || (state.rightMode !== "raw_base" ? state.rightMode : state.leftMode);
       const targetSuite = getSuiteIdForMode(modeToSpeak) || state.jevId || state.loraId || state.localId;
       if (!customText && !targetSuite) {
@@ -1477,7 +1489,8 @@ def render_arena_html() -> str:
       }
       const btn = document.getElementById("btn-speak");
       btn.disabled = true;
-      setVoiceStatus("Generating spoken explanation with local Piper voice…");
+      const prefixStr = statusPrefix ? `${statusPrefix} | ` : "";
+      setVoiceStatus(`${prefixStr}Generating spoken explanation with local Piper voice...`);
       try {
         const body = customText ? { text: customText } : { suite_id: targetSuite, layout: state.layout };
         const res = await fetch("/api/voice/speak", {
@@ -1486,7 +1499,7 @@ def render_arena_html() -> str:
           body: JSON.stringify(body),
         });
         if (!res.ok) {
-          setVoiceStatus("Voice error: " + await extractErrorText(res));
+          setVoiceStatus(`${prefixStr}Voice error: ` + await extractErrorText(res));
           return;
         }
         const narration = res.headers.get("X-Sightline-Narration") || customText || "Playing verdict";
@@ -1497,9 +1510,9 @@ def render_arena_html() -> str:
         const audio = document.getElementById("tts-audio");
         audio.src = url;
         audio.play().catch(() => {});
-        setVoiceStatus("Piper TTS: " + narration);
+        setVoiceStatus(`${prefixStr}Piper TTS: ${narration}`);
       } catch (err) {
-        setVoiceStatus("Voice request failed: " + err.message);
+        setVoiceStatus(`${prefixStr}Voice request failed: ` + err.message);
       } finally {
         btn.disabled = false;
       }
@@ -1518,9 +1531,10 @@ def render_arena_html() -> str:
         state.rightMode = "jev";
       }
       renderAll();
-      setVoiceStatus(`Heard (${payload.backend}, ${payload.elapsed_sec}s): "${payload.transcript}" -> ${cmd.summary}`);
+      const heardMsg = `Heard (${payload.backend}, ${payload.elapsed_sec}s): "${payload.transcript}" -> ${cmd.summary}`;
+      setVoiceStatus(heardMsg);
       if (cmd.intent === "speak") {
-        await speakCurrentVerdict(cmd.gate || null);
+        await speakCurrentVerdict(cmd.gate || null, null, heardMsg);
       }
     }
 
@@ -1859,10 +1873,9 @@ def render_arena_html() -> str:
           const d = await r.json();
           if (d.command && d.command.layout) state.layout = d.command.layout;
           renderAll();
-          setVoiceStatus(
-            `Voice demo OK (${d.stt_backend}, ${d.stt_elapsed_sec}s): heard "${d.transcript}"`
-          );
-          await speakCurrentVerdict(state.rightMode, d.verdict_text);
+          const demoMsg = `Voice demo OK (${d.stt_backend}, ${d.stt_elapsed_sec}s): heard "${d.transcript}"`;
+          setVoiceStatus(demoMsg);
+          await speakCurrentVerdict(state.rightMode, d.verdict_text, demoMsg);
         } catch (err) {
           setVoiceStatus("Voice demo failed: " + err.message);
         } finally {
