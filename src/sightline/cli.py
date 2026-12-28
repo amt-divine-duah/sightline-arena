@@ -161,11 +161,13 @@ def cmd_gen_dataset(args: argparse.Namespace) -> None:
 def cmd_compare(args: argparse.Namespace) -> None:
     local_dir = Path(args.local_dir)
     jev_dir = Path(args.jev_dir)
+    lora_dir = Path(args.lora_dir) if args.lora_dir else None
     output_path = Path(args.output)
     md = render_comparison_markdown(
         local_suite_dir=local_dir,
         jev_suite_dir=jev_dir,
         assets_rel_prefix=args.assets_prefix,
+        lora_suite_dir=lora_dir,
     )
     output_path.write_text(md, encoding="utf-8")
     print(f"[sightline] Wrote side-by-side comparison report to {output_path}")
@@ -262,9 +264,10 @@ def main() -> None:
     p_gen.add_argument("--zip-out", default=str(PROJECT_ROOT / "data" / "sightline_synth_dataset.zip"))
     p_gen.set_defaults(func=cmd_gen_dataset)
 
-    p_cmp = sub.add_parser("compare", help="Generate side-by-side Local vs. Jev RESULTS.md")
+    p_cmp = sub.add_parser("compare", help="Generate side-by-side Local vs. Jev (and optional LoRA) RESULTS.md")
     p_cmp.add_argument("local_dir", help="Path to local gate run directory")
     p_cmp.add_argument("jev_dir", help="Path to Jev gate run directory")
+    p_cmp.add_argument("--lora-dir", default=None, help="Optional path to raw LoRA run directory")
     p_cmp.add_argument("--output", default=str(PROJECT_ROOT / "RESULTS.md"))
     p_cmp.add_argument("--assets-prefix", default="assets/results")
     p_cmp.set_defaults(func=cmd_compare)

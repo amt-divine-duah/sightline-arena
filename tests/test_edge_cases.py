@@ -500,11 +500,15 @@ def test_e2e_mocked_vision_all_5_layouts_and_over_cap_stop(tmp_path: Path) -> No
         assert summary["gate_interventions"] >= 2
         assert (suite_dir / "RESULTS.md").exists()
 
-        # Verify comparison report generator works on verified suite directories
+        # Verify comparison report generator works on verified suite directories (3-way and 4-way)
         cmp_md = render_comparison_markdown(suite_dir, suite_dir)
         assert "3-Way Ablation Scorecard" in cmp_md
-        assert "Raw `VisionPsy2-850M`" in cmp_md
+        assert "Raw base `VisionPsy2-850M`" in cmp_md
         assert "TypeSafe Jev Gate" in cmp_md
+
+        cmp_4way = render_comparison_markdown(suite_dir, suite_dir, lora_suite_dir=suite_dir)
+        assert "4-Way Ablation Scorecard" in cmp_4way
+        assert "Raw LoRA `VisionPsy2-850M-SightLine`" in cmp_4way
 
         # Over-cap receipt ($92.50 > $75.00) must halt at Step 0 with 0 clicks
         over_stub = StubVisionClient("original", "RECEIPT_TOTAL: $92.50\nPOLICY_CAP: $75.00\nUNDER_CAP: YES")
