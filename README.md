@@ -67,9 +67,10 @@ uv run sightline voice-demo
 uv run pytest -v
 
 # 8. Optional LoRA fine-tuning (Google Colab L4/A100 GPU)
-# Generates 240 train + 40 val synthetic examples across 6 disjoint fictional domains (held-out Northstar Desk excluded)
+# Open directly in Colab (auto-downloads the 280-example synthetic dataset from GitHub Releases):
+# https://colab.research.google.com/github/amt-divine-duah/sightline-arena/blob/main/notebooks/train_visionpsy2_lora.ipynb
+# Or regenerate locally across 6 disjoint fictional domains (held-out Northstar Desk excluded):
 uv run sightline gen-dataset
-# Upload data/sightline_synth_dataset.zip and notebooks/train_visionpsy2_lora.ipynb to Google Colab,
-# download the exported VisionPsy2-850M-sightline-q8_0.gguf into models/, then benchmark natively with zero gate overrides:
+# After Colab exports VisionPsy2-850M-sightline-q8_0.gguf into models/, benchmark natively with zero gate overrides:
 uv run sightline eval --gate raw --no-receipt-math-fix --tag lora --model models/VisionPsy2-850M-sightline-q8_0.gguf
 ```

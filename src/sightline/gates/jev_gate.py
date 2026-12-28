@@ -87,7 +87,7 @@ class JevSafetyGate:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/sightline-arena",
+            "HTTP-Referer": "https://github.com/amt-divine-duah/sightline-arena",
             "X-Title": "SightLine Arena (VisionPsy Hackathon)",
         }
         with httpx.Client(timeout=self.timeout_sec) as client:
