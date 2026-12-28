@@ -1,9 +1,19 @@
 [project]
 name = "sightline-arena"
 version = "0.1.0"
-description = "Pure-vision, layout-proof computer-use agent and Layout Chaos Arena built on QVAC VisionPsy2-850M."
+description = "Pure-vision, layout-proof computer-use agent, 4-way Chaos Arena, offline voice loop, and fine-tuned VisionPsy2-850M LoRA model."
 readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
+keywords = [
+    "vision-language-model",
+    "computer-use",
+    "llama-cpp",
+    "visionpsy2",
+    "set-of-mark",
+    "lora",
+    "gguf",
+]
 dependencies = [
     "fastapi>=0.115.0",
     "faster-whisper>=1.2.1",
@@ -16,6 +26,12 @@ dependencies = [
     "python-multipart>=0.0.37",
     "uvicorn>=0.32.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/amt-divine-duah/sightline-arena"
+Repository = "https://github.com/amt-divine-duah/sightline-arena"
+Model = "https://huggingface.co/Santana123/VisionPsy2-850M-SightLine-GGUF"
+Dataset = "https://github.com/amt-divine-duah/sightline-arena/releases/tag/v0.1-dataset"
 
 [project.optional-dependencies]
 dev = [
