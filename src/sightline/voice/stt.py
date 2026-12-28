@@ -168,8 +168,8 @@ class LocalSTT:
                 vad_filter=False,
                 initial_prompt=(
                     "SightLine Chaos Arena commands: original, mirrored, rearranged, "
-                    "missing target, duplicate target, local gate, Jev gate, TypeSafe, "
-                    "OpenRouter, VisionPsy2, explain verdict."
+                    "missing target, duplicate target, local gate, Jev gate, LoRA, fine-tuned, "
+                    "TypeSafe, OpenRouter, VisionPsy2, explain verdict."
                 ),
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()

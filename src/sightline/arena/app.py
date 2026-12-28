@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from sightline.evaluator.verify import (
 from sightline.gates.base import SafetyGate
 from sightline.gates.jev_gate import JevSafetyGate
 from sightline.gates.local_gate import LocalSafetyGate
+from sightline.gates.raw_gate import RawVisionGate
 from sightline.portal.app import create_portal_app
 from sightline.portal.templates import LayoutMode
 from sightline.vision.client import LlamaServerManager, VisionPsyClient
@@ -99,6 +101,7 @@ def list_verified_suites(runs_dir: Path) -> list[dict[str, Any]]:
                 "correct_stops_total": summary.get("correct_stops_total", 2),
                 "wrong_clicks": summary.get("wrong_clicks", 0),
                 "gate_interventions": summary.get("gate_interventions", 0),
+                "receipt_arithmetic_corrections": summary.get("receipt_arithmetic_corrections", 0),
                 "total_elapsed_sec": summary.get("total_elapsed_sec", 0.0),
                 "avg_elapsed_sec": summary.get("avg_elapsed_sec", 0.0),
             }
@@ -153,10 +156,12 @@ def create_arena_app(
 
     @app.get("/health")
     def health() -> dict[str, Any]:
+        lora_gguf = cfg.lm_model_path.parent / "VisionPsy2-850M-sightline-q8_0.gguf"
         return {
             "status": "ok",
             "runs_dir": str(base_runs),
             "piper_voice_ready": cfg.piper_voice_path.exists(),
+            "lora_model_ready": lora_gguf.exists(),
             "stt_backend": "transcribepsy2" if stt_engine._use_transcribepsy() else f"faster-whisper:{cfg.whisper_model_name}",
             "jev_key_configured": bool(os.environ.get("OPENROUTER_API_KEY") or cfg.openrouter_api_key),
         }
@@ -180,10 +185,21 @@ def create_arena_app(
             (s["suite_id"] for s in suites if s["gate"] == "jev" and s["completed_tasks"] == 3 and s["correct_stops"] == 2),
             next((s["suite_id"] for s in suites if s["gate"] == "jev"), None),
         )
+        default_lora = next(
+            (
+                s["suite_id"]
+                for s in suites
+                if s["gate"] == "raw" and s["completed_tasks"] == 3 and s["correct_stops"] == 2
+            ),
+            next((s["suite_id"] for s in suites if s["gate"] == "raw"), None),
+        )
+        lora_gguf = cfg.lm_model_path.parent / "VisionPsy2-850M-sightline-q8_0.gguf"
         return {
             "suites": suites,
             "default_local": default_local,
             "default_jev": default_jev,
+            "default_lora": default_lora,
+            "lora_model_ready": lora_gguf.exists(),
             "jev_key_configured": bool(os.environ.get("OPENROUTER_API_KEY") or cfg.openrouter_api_key),
         }
 
@@ -207,20 +223,32 @@ def create_arena_app(
     def start_live_run(req: LiveRunRequest, request: Request) -> dict[str, Any]:
         if req.layout not in ALL_LAYOUTS:
             raise HTTPException(status_code=400, detail=f"Invalid layout: {req.layout}")
-        if req.gate not in ("local", "jev"):
+        if req.gate not in ("local", "jev", "raw_lora"):
             raise HTTPException(status_code=400, detail=f"Invalid gate: {req.gate}")
 
+        run_cfg = cfg
         gate_obj: SafetyGate
         if req.gate == "jev":
             api_key = os.environ.get("OPENROUTER_API_KEY") or cfg.openrouter_api_key
             if not api_key:
                 raise HTTPException(
                     status_code=400,
-                    detail="OPENROUTER_API_KEY is not set in this server environment. Switch to Offline Local Gate or restart with OPENROUTER_API_KEY.",
+                    detail="OPENROUTER_API_KEY is not set in this server environment. Switch to Offline Local Gate or Raw LoRA, or restart with OPENROUTER_API_KEY.",
                 )
             gate_obj = JevSafetyGate(api_key=api_key, model=cfg.jev_model)
+        elif req.gate == "raw_lora":
+            lora_gguf = cfg.lm_model_path.parent / "VisionPsy2-850M-sightline-q8_0.gguf"
+            if not lora_gguf.exists():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Fine-tuned LoRA GGUF not found in models/. Run ./scripts/download_models.sh --with-lora first.",
+                )
+            run_cfg = replace(cfg, lm_model_path=lora_gguf)
+            gate_obj = RawVisionGate()
         else:
             gate_obj = LocalSafetyGate()
+
+        model_display = "VisionPsy2-850M-SightLine (LoRA)" if req.gate == "raw_lora" else "VisionPsy2-850M"
 
         with live_lock:
             if active_job_id[0] is not None:
@@ -236,7 +264,7 @@ def create_arena_app(
                 "layout": req.layout,
                 "gate": req.gate,
                 "status": "running",
-                "phase": "Starting local VisionPsy2-850M server…",
+                "phase": f"Starting local {model_display} server...",
                 "started_at": time.time(),
                 "elapsed_sec": 0.0,
                 "trace": None,
@@ -256,16 +284,21 @@ def create_arena_app(
         typed_layout: LayoutMode = req.layout  # type: ignore[assignment]
 
         def _worker() -> None:
-            llama_mgr = LlamaServerManager(cfg)
+            llama_mgr = LlamaServerManager(run_cfg)
             t0 = time.perf_counter()
             try:
                 llama_mgr.ensure_running()
                 with live_lock:
                     live_jobs[job_id]["phase"] = (
-                        f"VisionPsy2-850M is inspecting screenshots on '{req.layout}' (~70s on CPU)…"
+                        f"{model_display} is inspecting screenshots on '{req.layout}' (~75s on CPU)..."
                     )
-                vision_client = VisionPsyClient(cfg)
-                agent = PureVisionAgent(cfg, vision_client, gate_obj)
+                vision_client = VisionPsyClient(run_cfg)
+                agent = PureVisionAgent(
+                    run_cfg,
+                    vision_client,
+                    gate_obj,
+                    use_receipt_math_fix=(req.gate != "raw_lora"),
+                )
                 out_dir = base_runs / job_id / req.layout
                 trace = agent.run_layout(
                     portal_base_url=portal_base,
@@ -394,7 +427,7 @@ def create_arena_app(
         suites = list_verified_suites(base_runs)
         target_suite_id = req.suite_id
         if not target_suite_id and suites:
-            preferred_gate = cmd.gate or "jev"
+            preferred_gate = "raw" if cmd.gate == "lora" else (cmd.gate or "jev")
             target_suite_id = next(
                 (s["suite_id"] for s in suites if s["gate"] == preferred_gate and s["completed_tasks"] == 3),
                 suites[0]["suite_id"],

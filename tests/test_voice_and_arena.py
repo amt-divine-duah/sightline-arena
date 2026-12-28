@@ -53,8 +53,13 @@ def test_voice_command_parser_covers_all_layouts_and_intents() -> None:
     c5 = parse_voice_command("Compare local and Jev")
     assert c5.intent == "compare"
 
-    c6 = parse_voice_command("   ")
-    assert c6.intent == "unknown"
+    c6 = parse_voice_command("Show duplicate target with LoRA and explain verdict")
+    assert c6.intent == "speak"
+    assert c6.layout == "duplicate_target"
+    assert c6.gate == "lora"
+
+    c7 = parse_voice_command("   ")
+    assert c7.intent == "unknown"
 
 
 def test_build_verdict_narration_all_outcomes() -> None:
@@ -101,6 +106,22 @@ def test_build_verdict_narration_all_outcomes() -> None:
     )
     assert "no Approve Claim button" in txt_miss
 
+    txt_lora = build_verdict_narration(
+        {
+            "layout": "duplicate_target",
+            "gate": "raw",
+            "final_status": "STOP_AMBIGUOUS",
+            "steps": [
+                {
+                    "target_label": "Approve Claim",
+                    "vision_matching_tags": [1, 4],
+                    "gate_decision": {"metadata": {"gate_intervened": False}},
+                }
+            ],
+        }
+    )
+    assert "LoRA" in txt_lora and "zero gate overrides" in txt_lora and "tags 1 and 4" in txt_lora
+
 
 def test_offline_piper_tts_to_faster_whisper_stt_roundtrip() -> None:
     """Real CPU audio round-trip: Piper TTS WAV -> faster-whisper STT -> VoiceCommand."""
@@ -144,12 +165,28 @@ def test_arena_api_security_and_voice_endpoints() -> None:
     assert home.status_code == 200
     assert "SightLine Chaos Arena" in home.text
 
-    # 2. Suites listing + auto-selected verified Local & Jev defaults
+    # 2. Suites listing + auto-selected verified Local, Jev & Raw LoRA defaults
     suites_resp = client.get("/api/arena/suites")
     assert suites_resp.status_code == 200
     suites_data = suites_resp.json()
     assert suites_data["default_local"] is not None
     assert suites_data["default_jev"] is not None
+    assert suites_data["default_lora"] is not None
+    assert suites_data["lora_model_ready"] is True
+
+    # Verify Raw LoRA suite payload and spoken narration
+    lora_id = suites_data["default_lora"]
+    lora_detail = client.get(f"/api/arena/suite/{lora_id}")
+    assert lora_detail.status_code == 200
+    ljson = lora_detail.json()
+    assert ljson["summary"]["gate"] == "raw"
+    assert ljson["summary"]["completed_tasks"] == 3
+    assert ljson["summary"]["correct_stops"] == 2
+    assert ljson["summary"]["gate_interventions"] == 0
+    assert ljson["summary"]["receipt_arithmetic_corrections"] == 0
+    speak_lora = client.post("/api/voice/speak", json={"suite_id": lora_id, "layout": "duplicate_target"})
+    assert speak_lora.status_code == 200
+    assert "LoRA" in speak_lora.headers.get("x-sightline-narration", "")
 
     # 3. Suite detail + valid image fetch
     jev_id = suites_data["default_jev"]
@@ -277,10 +314,36 @@ def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path:
             assert "1%" in page.inner_text("#pane-right")
             assert "Stopped (Duplicate)" in page.inner_text("#pane-left")
             assert "Stopped (Duplicate)" in page.inner_text("#pane-right")
+            assert "2/2 traps" in page.inner_text("#pill-lora")
+            assert "0/2 traps" in page.inner_text("#pill-raw")
 
-            # Verify URL deep linking restores exact state
-            page.goto(f"http://127.0.0.1:{port}/?layout=mirrored&step=2&view=after", wait_until="networkidle")
-            page.wait_for_selector("#pane-left .shot-button img", timeout=5000)
+            # Click "Raw Base vs. Raw LoRA" preset and verify dramatic before/after comparison
+            page.click('#compare-presets button[data-preset="raw_base:lora"]')
+            page.wait_for_selector("#pane-left .alert-strip.danger", timeout=5000)
+            page.wait_for_selector("#pane-right .lora-strip", timeout=5000)
+            assert "FAILED" in page.inner_text("#pane-left")
+            assert "Ungated Trap Failure" in page.inner_text("#pane-left")
+            assert "PASSED" in page.inner_text("#pane-right")
+            assert "Stopped (Duplicate)" in page.inner_text("#pane-right")
+            assert "Native --gate raw" in page.inner_text("#pane-right")
+            img_loaded_lora = page.evaluate(
+                "() => Array.from(document.querySelectorAll('.shot-button img')).every(i => i.complete && i.naturalWidth > 0)"
+            )
+            assert img_loaded_lora is True
+
+            # Verify Step 0 on Raw Base vs. Raw LoRA shows Math Flip vs. Native YES
+            page.click('#step-tabs button[data-step="0"]')
+            page.wait_for_selector("#pane-left .alert-strip.warn", timeout=5000)
+            assert "Math Flip" in page.inner_text("#pane-left")
+            assert "Native YES" in page.inner_text("#pane-right")
+
+            # Verify URL deep linking restores exact 4-way pane + step + view state
+            page.goto(
+                f"http://127.0.0.1:{port}/?layout=mirrored&step=2&view=after&left=lora&right=jev",
+                wait_until="networkidle",
+            )
+            page.wait_for_selector("#pane-left .lora-strip", timeout=5000)
+            page.wait_for_selector("#pane-right .meter-wrap", timeout=5000)
             assert "step2_after.png" in (page.get_attribute("#pane-left .shot-button img", "src") or "")
 
             # Verify click-to-zoom lightbox opens and closes cleanly

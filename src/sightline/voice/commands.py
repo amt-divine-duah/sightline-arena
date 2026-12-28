@@ -13,7 +13,7 @@ VoiceIntent = Literal["inspect", "speak", "compare", "unknown"]
 class VoiceCommand:
     intent: VoiceIntent
     layout: LayoutMode | None
-    gate: Literal["local", "jev"] | None
+    gate: Literal["local", "jev", "lora"] | None
     step_index: int | None
     raw_transcript: str
     summary: str
@@ -57,9 +57,11 @@ def parse_voice_command(transcript: str) -> VoiceCommand:
     elif any(k in text for k in ("original", "default", "standard", "baseline")):
         layout = "original"
 
-    # Detect gate preference
-    gate: Literal["local", "jev"] | None = None
-    if any(k in text for k in ("jev", "jeff", "jeb", "gev", "openrouter", "typesafe", "calibrated")):
+    # Detect gate / model mode preference
+    gate: Literal["local", "jev", "lora"] | None = None
+    if any(k in text for k in ("lora", "laura", "fine tuned", "finetuned", "raw model")):
+        gate = "lora"
+    elif any(k in text for k in ("jev", "jeff", "jeb", "gev", "openrouter", "typesafe", "calibrated")):
         gate = "jev"
     elif any(k in text for k in ("local", "offline")):
         gate = "local"

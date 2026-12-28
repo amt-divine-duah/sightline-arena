@@ -50,7 +50,12 @@ def build_verdict_narration(trace: dict[str, Any]) -> str:
     """Build a concise, natural spoken explanation of a Track 2 run trace."""
     layout = str(trace.get("layout", "unknown")).replace("_", " ")
     gate = str(trace.get("gate", "local"))
-    gate_label = "TypeSafe Jev gate" if gate == "jev" else "local safety gate"
+    if gate == "jev":
+        gate_label = "TypeSafe Jev gate"
+    elif gate == "raw":
+        gate_label = "fine-tuned VisionPsy2 LoRA model with zero gate overrides"
+    else:
+        gate_label = "local safety gate"
     status = str(trace.get("final_status", "UNKNOWN"))
     steps = trace.get("steps") or []
     ra = trace.get("receipt_audit") or {}
@@ -69,7 +74,7 @@ def build_verdict_narration(trace: dict[str, Any]) -> str:
         last_step = steps[-1] if steps else {}
         gd = last_step.get("gate_decision") or {}
         meta = gd.get("metadata") or {}
-        tags = meta.get("matched_tags") or []
+        tags = meta.get("matched_tags") or last_step.get("vision_matching_tags") or []
         target = last_step.get("target_label", "target button")
         noul = meta.get("safe_to_click_noul")
         tag_phrase = (
