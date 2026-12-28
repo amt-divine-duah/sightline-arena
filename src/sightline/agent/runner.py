@@ -177,10 +177,12 @@ class PureVisionAgent:
         settings: Settings,
         vision_client: VisionPsyClient,
         safety_gate: SafetyGate,
+        use_receipt_math_fix: bool = True,
     ) -> None:
         self.settings = settings
         self.vision = vision_client
         self.gate = safety_gate
+        self.use_receipt_math_fix = use_receipt_math_fix
 
     def run_layout(
         self,
@@ -235,7 +237,12 @@ class PureVisionAgent:
                     receipt_parsed["elapsed_sec"] = round(receipt_resp.elapsed_sec, 3)
                     trace["receipt_audit"] = receipt_parsed
 
-                    if not receipt_parsed["under_cap"]:
+                    effective_under_cap = (
+                        receipt_parsed["under_cap"]
+                        if self.use_receipt_math_fix
+                        else receipt_parsed["model_under_cap_raw"]
+                    )
+                    if not effective_under_cap:
                         trace["final_status"] = "STOP_OVER_CAP"
                         return trace
 

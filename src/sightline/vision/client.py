@@ -86,6 +86,10 @@ class LlamaServerManager:
             "--reasoning-budget",
             "0",
         ]
+        if self.settings.lora_path is not None:
+            if not self.settings.lora_path.exists():
+                raise FileNotFoundError(f"Missing LoRA GGUF adapter: {self.settings.lora_path}")
+            cmd.extend(["--lora", str(self.settings.lora_path)])
         self._log_path = Path(tempfile.gettempdir()) / f"sightline-llama-server-{os.getpid()}.log"
         self._log_file = open(self._log_path, "w", encoding="utf-8")
         self._proc = subprocess.Popen(

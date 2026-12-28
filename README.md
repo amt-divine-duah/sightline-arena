@@ -65,4 +65,11 @@ uv run sightline arena --host 127.0.0.1 --port 8096
 # 7. Run offline Piper TTS -> local STT -> spoken verdict demo & automated test suite
 uv run sightline voice-demo
 uv run pytest -v
+
+# 8. Optional LoRA fine-tuning (Google Colab L4/A100 GPU)
+# Generates 240 train + 40 val synthetic examples across 6 disjoint fictional domains (held-out Northstar Desk excluded)
+uv run sightline gen-dataset
+# Upload data/sightline_synth_dataset.zip and notebooks/train_visionpsy2_lora.ipynb to Google Colab,
+# download the exported VisionPsy2-850M-sightline-q8_0.gguf into models/, then benchmark natively with zero gate overrides:
+uv run sightline eval --gate raw --no-receipt-math-fix --tag lora --model models/VisionPsy2-850M-sightline-q8_0.gguf
 ```

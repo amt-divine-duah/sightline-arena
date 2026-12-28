@@ -27,6 +27,13 @@ class Settings:
             )
         )
     )
+    lora_path: Path | None = field(
+        default_factory=lambda: (
+            Path(os.environ["SIGHTLINE_LORA_PATH"])
+            if os.environ.get("SIGHTLINE_LORA_PATH")
+            else None
+        )
+    )
     llama_server_bin: str = field(
         default_factory=lambda: os.environ.get(
             "SIGHTLINE_LLAMA_SERVER_BIN",

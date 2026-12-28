@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,8 +19,10 @@ from sightline.evaluator.verify import ALL_LAYOUTS, render_comparison_markdown, 
 from sightline.gates.base import SafetyGate
 from sightline.gates.jev_gate import JevSafetyGate
 from sightline.gates.local_gate import LocalSafetyGate
+from sightline.gates.raw_gate import RawVisionGate
 from sightline.portal.app import create_portal_app
 from sightline.portal.templates import LayoutMode
+from sightline.training.synth_dataset import generate_synthetic_dataset
 from sightline.vision.client import LlamaServerManager, VisionPsyClient
 from sightline.voice.commands import parse_voice_command
 from sightline.voice.stt import LocalSTT
@@ -46,6 +49,8 @@ def _start_portal_in_thread(host: str, port: int) -> tuple[uvicorn.Server, threa
 
 
 def _build_gate(gate_name: str, settings: Settings) -> SafetyGate:
+    if gate_name == "raw":
+        return RawVisionGate()
     if gate_name == "local":
         return LocalSafetyGate()
     if gate_name == "jev":
@@ -64,10 +69,15 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
 def cmd_eval(args: argparse.Namespace) -> None:
     settings = Settings()
+    if args.model:
+        settings = replace(settings, lm_model_path=Path(args.model))
+    if args.lora:
+        settings = replace(settings, lora_path=Path(args.lora))
     gate = _build_gate(args.gate, settings)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    suite_id = f"{stamp}-{args.gate}"
+    tag_suffix = f"-{args.tag}" if args.tag else ""
+    suite_id = f"{stamp}-{args.gate}{tag_suffix}"
     suite_dir = DEFAULT_RUNS_DIR / suite_id
     suite_dir.mkdir(parents=True, exist_ok=True)
 
@@ -76,10 +86,18 @@ def cmd_eval(args: argparse.Namespace) -> None:
 
     llama_mgr = LlamaServerManager(settings, threads=args.threads)
     try:
-        print(f"[sightline] Ensuring VisionPsy2-850M llama-server at {settings.llama_server_url}...")
+        print(
+            f"[sightline] Ensuring VisionPsy2 llama-server at {settings.llama_server_url} "
+            f"(model={settings.lm_model_path.name}, lora={settings.lora_path.name if settings.lora_path else 'none'})..."
+        )
         llama_mgr.ensure_running()
         vision_client = VisionPsyClient(settings)
-        agent = PureVisionAgent(settings, vision_client, gate)
+        agent = PureVisionAgent(
+            settings,
+            vision_client,
+            gate,
+            use_receipt_math_fix=not args.no_receipt_math_fix,
+        )
 
         layouts: tuple[LayoutMode, ...] = (
             tuple(args.layouts) if args.layouts else ALL_LAYOUTS  # type: ignore[assignment]
@@ -101,10 +119,14 @@ def cmd_eval(args: argparse.Namespace) -> None:
 
         if set(layouts) == set(ALL_LAYOUTS):
             print("[sightline] Running separate evaluator verification...")
+            model_desc = settings.lm_model_path.name
+            if settings.lora_path:
+                model_desc += f" + lora:{settings.lora_path.name}"
             summary = verify_suite(
                 suite_dir=suite_dir,
                 portal_base_url=portal_base,
                 gate_name=args.gate,
+                model_name=model_desc,
             )
             if args.write_root_results:
                 (PROJECT_ROOT / "RESULTS.md").write_text(
@@ -117,6 +139,23 @@ def cmd_eval(args: argparse.Namespace) -> None:
     finally:
         llama_mgr.stop()
         portal_server.should_exit = True
+
+
+def cmd_gen_dataset(args: argparse.Namespace) -> None:
+    out_dir = Path(args.out_dir)
+    zip_path = Path(args.zip_out) if args.zip_out else None
+    print(
+        f"[sightline] Generating synthetic LoRA dataset: "
+        f"train={args.num_train}, val={args.num_val}, seed={args.seed}..."
+    )
+    manifest = generate_synthetic_dataset(
+        output_dir=out_dir,
+        num_train=args.num_train,
+        num_val=args.num_val,
+        seed=args.seed,
+        zip_output=zip_path,
+    )
+    print(json.dumps(manifest, indent=2))
 
 
 def cmd_compare(args: argparse.Namespace) -> None:
@@ -198,11 +237,30 @@ def main() -> None:
     p_serve.set_defaults(func=cmd_serve)
 
     p_eval = sub.add_parser("eval", help="Run Track 2 pure-vision evaluation suite")
-    p_eval.add_argument("--gate", choices=["local", "jev"], default="local")
+    p_eval.add_argument("--gate", choices=["raw", "local", "jev"], default="local")
+    p_eval.add_argument("--model", default=None, help="Override path to VisionPsy2 GGUF model")
+    p_eval.add_argument("--lora", default=None, help="Optional path to LoRA GGUF adapter")
+    p_eval.add_argument("--tag", default=None, help="Optional label suffix for run directory")
+    p_eval.add_argument(
+        "--no-receipt-math-fix",
+        action="store_true",
+        help="Use VisionPsy2's raw UNDER_CAP YES/NO output without deterministic float comparison",
+    )
     p_eval.add_argument("--threads", type=int, default=4)
     p_eval.add_argument("--layouts", nargs="*", default=None)
     p_eval.add_argument("--write-root-results", action="store_true")
     p_eval.set_defaults(func=cmd_eval)
+
+    p_gen = sub.add_parser(
+        "gen-dataset",
+        help="Generate held-out-clean synthetic UI & receipt dataset for Colab LoRA fine-tuning",
+    )
+    p_gen.add_argument("--num-train", type=int, default=240)
+    p_gen.add_argument("--num-val", type=int, default=40)
+    p_gen.add_argument("--seed", type=int, default=42)
+    p_gen.add_argument("--out-dir", default=str(PROJECT_ROOT / "data" / "synth_lora"))
+    p_gen.add_argument("--zip-out", default=str(PROJECT_ROOT / "data" / "sightline_synth_dataset.zip"))
+    p_gen.set_defaults(func=cmd_gen_dataset)
 
     p_cmp = sub.add_parser("compare", help="Generate side-by-side Local vs. Jev RESULTS.md")
     p_cmp.add_argument("local_dir", help="Path to local gate run directory")
