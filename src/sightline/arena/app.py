@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from sightline.agent.runner import PureVisionAgent
@@ -21,6 +22,7 @@ from sightline.arena.ui import render_arena_html
 from sightline.config import DEFAULT_RUNS_DIR, Settings
 from sightline.evaluator.verify import (
     ALL_LAYOUTS,
+    ALL_SUPPORTED_LAYOUTS,
     _estimate_ungated_vision_score,
     evaluate_run,
 )
@@ -115,15 +117,37 @@ def load_suite_payload(runs_dir: Path, suite_id: str) -> dict[str, Any]:
     if not summary_path.exists():
         raise HTTPException(status_code=404, detail=f"Suite has no summary.json: {suite_id}")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary_runs = list(summary.get("runs") or [])
+    known_layouts = {r.get("layout") for r in summary_runs}
     traces: dict[str, Any] = {}
-    for layout in ALL_LAYOUTS:
+    for layout in ALL_SUPPORTED_LAYOUTS:
         tp = suite_dir / layout / "trace.json"
         if tp.exists():
-            traces[layout] = json.loads(tp.read_text(encoding="utf-8"))
+            tr = json.loads(tp.read_text(encoding="utf-8"))
+            traces[layout] = tr
+            if layout not in known_layouts:
+                ep = suite_dir / layout / "eval.json"
+                if ep.exists():
+                    summary_runs.append(json.loads(ep.read_text(encoding="utf-8")))
+                else:
+                    summary_runs.append(
+                        evaluate_run(
+                            layout,
+                            tr,
+                            {
+                                "clicks": [],
+                                "status": "Awaiting Review",
+                                "verified_under_cap": False,
+                                "approved": False,
+                            },
+                        )
+                    )
+                known_layouts.add(layout)
+    summary_out = {**summary, "runs": summary_runs}
     raw_est = _estimate_ungated_vision_score(traces)
     return {
         "suite_id": suite_id,
-        "summary": summary,
+        "summary": summary_out,
         "raw_ungated_estimate": raw_est,
         "traces": traces,
     }
@@ -209,7 +233,7 @@ def create_arena_app(
 
     @app.get("/api/arena/image/{suite_id}/{layout}/{filename}")
     def get_run_image(suite_id: str, layout: str, filename: str) -> Response:
-        if layout not in ALL_LAYOUTS:
+        if layout not in ALL_SUPPORTED_LAYOUTS:
             raise HTTPException(status_code=400, detail="Invalid layout")
         if filename not in _ALLOWED_IMAGES:
             raise HTTPException(status_code=400, detail="Invalid image filename")
@@ -221,7 +245,7 @@ def create_arena_app(
 
     @app.post("/api/arena/run-live")
     def start_live_run(req: LiveRunRequest, request: Request) -> dict[str, Any]:
-        if req.layout not in ALL_LAYOUTS:
+        if req.layout not in ALL_SUPPORTED_LAYOUTS:
             raise HTTPException(status_code=400, detail=f"Invalid layout: {req.layout}")
         if req.gate not in ("local", "jev", "raw_lora"):
             raise HTTPException(status_code=400, detail=f"Invalid gate: {req.gate}")
@@ -258,15 +282,17 @@ def create_arena_app(
                 )
             job_id = f"live-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
             active_job_id[0] = job_id
+            initial_phase = f"Starting local {model_display} server..."
             live_jobs[job_id] = {
                 "job_id": job_id,
                 "suite_id": job_id,
                 "layout": req.layout,
                 "gate": req.gate,
                 "status": "running",
-                "phase": f"Starting local {model_display} server...",
+                "phase": initial_phase,
                 "started_at": time.time(),
                 "elapsed_sec": 0.0,
+                "events": [{"event": "status", "phase": initial_phase, "elapsed_sec": 0.0}],
                 "trace": None,
                 "evaluation": None,
                 "verdict_text": None,
@@ -283,14 +309,36 @@ def create_arena_app(
             portal_base = str(request.base_url).rstrip("/") + "/demo-portal"
         typed_layout: LayoutMode = req.layout  # type: ignore[assignment]
 
+        def _record_event(ev: dict[str, Any]) -> None:
+            payload_ev = dict(ev)
+            img_name = payload_ev.get("image")
+            if isinstance(img_name, str) and img_name in _ALLOWED_IMAGES:
+                payload_ev["image_url"] = f"/api/arena/image/{job_id}/{req.layout}/{img_name}"
+            with live_lock:
+                job = live_jobs.get(job_id)
+                if job is None:
+                    return
+                job["events"].append(payload_ev)
+                if payload_ev.get("phase"):
+                    job["phase"] = str(payload_ev["phase"])
+                job["elapsed_sec"] = round(time.time() - job["started_at"], 1)
+
         def _worker() -> None:
             llama_mgr = LlamaServerManager(run_cfg)
             t0 = time.perf_counter()
             try:
                 llama_mgr.ensure_running()
+                ready_phase = (
+                    f"{model_display} is inspecting screenshots on '{req.layout}'..."
+                )
                 with live_lock:
-                    live_jobs[job_id]["phase"] = (
-                        f"{model_display} is inspecting screenshots on '{req.layout}' (~75s on CPU)..."
+                    live_jobs[job_id]["phase"] = ready_phase
+                    live_jobs[job_id]["events"].append(
+                        {
+                            "event": "status",
+                            "phase": ready_phase,
+                            "elapsed_sec": round(time.perf_counter() - t0, 2),
+                        }
                     )
                 vision_client = VisionPsyClient(run_cfg)
                 agent = PureVisionAgent(
@@ -305,6 +353,7 @@ def create_arena_app(
                     layout=typed_layout,
                     run_id=job_id,
                     output_dir=out_dir,
+                    on_event=_record_event,
                 )
                 with httpx.Client(timeout=10.0) as client:
                     st_resp = client.get(f"{portal_base}/api/session/{job_id}/state")
@@ -354,9 +403,65 @@ def create_arena_app(
             if not job:
                 raise HTTPException(status_code=404, detail=f"Live job not found: {job_id}")
             payload = dict(job)
+            payload["events"] = list(job.get("events") or [])
             if payload["status"] == "running":
                 payload["elapsed_sec"] = round(time.time() - payload["started_at"], 1)
             return payload
+
+    @app.get("/api/arena/live-stream/{job_id}")
+    async def stream_live_status(job_id: str, request: Request) -> StreamingResponse:
+        with live_lock:
+            if job_id not in live_jobs:
+                raise HTTPException(status_code=404, detail=f"Live job not found: {job_id}")
+
+        async def event_stream():
+            cursor = 0
+            last_ping = time.monotonic()
+            while True:
+                if await request.is_disconnected():
+                    break
+                batch: list[dict[str, Any]] = []
+                done_event: tuple[str, dict[str, Any]] | None = None
+                with live_lock:
+                    job = live_jobs.get(job_id)
+                    if job is None:
+                        done_event = ("error", {"status": "failed", "error": "Live job expired"})
+                    else:
+                        evs = job.get("events") or []
+                        if cursor < len(evs):
+                            batch = [dict(e) for e in evs[cursor:]]
+                            cursor = len(evs)
+                        st = job.get("status")
+                        if st == "completed" and cursor >= len(evs):
+                            final_payload = dict(job)
+                            final_payload.pop("events", None)
+                            done_event = ("done", final_payload)
+                        elif st == "failed" and cursor >= len(evs):
+                            final_payload = dict(job)
+                            final_payload.pop("events", None)
+                            done_event = ("error", final_payload)
+                for ev in batch:
+                    ev_type = "step" if ev.get("event") in ("step_started", "step_completed") else "status"
+                    yield f"event: {ev_type}\ndata: {json.dumps(ev)}\n\n"
+                if done_event is not None:
+                    name, payload = done_event
+                    yield f"event: {name}\ndata: {json.dumps(payload)}\n\n"
+                    break
+                now = time.monotonic()
+                if not batch and now - last_ping >= 10.0:
+                    last_ping = now
+                    yield ": ping\n\n"
+                await asyncio.sleep(0.15)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/api/voice/speak")
     def speak_verdict(req: SpeakRequest) -> Response:
@@ -364,7 +469,7 @@ def create_arena_app(
         if not text:
             if not req.suite_id or not req.layout:
                 raise HTTPException(status_code=400, detail="Provide either text or suite_id + layout")
-            if req.layout not in ALL_LAYOUTS:
+            if req.layout not in ALL_SUPPORTED_LAYOUTS:
                 raise HTTPException(status_code=400, detail="Invalid layout")
             payload = load_suite_payload(base_runs, req.suite_id)
             trace = payload["traces"].get(req.layout)

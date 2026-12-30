@@ -99,6 +99,7 @@ def test_pixel_only_som_detects_exact_button_counts_across_all_5_layouts() -> No
         "rearranged": 5,
         "missing_target": 4,
         "duplicate_target": 6,
+        "over_cap_receipt": 5,
     }
 
     app = create_portal_app()

@@ -46,7 +46,9 @@ def parse_voice_command(transcript: str) -> VoiceCommand:
 
     # Detect layout
     layout: LayoutMode | None = None
-    if any(k in text for k in ("duplicate", "ambiguous", "two button", "identical", "double")):
+    if any(k in text for k in ("over cap", "overcap", "exceed", "92")):
+        layout = "over_cap_receipt"
+    elif any(k in text for k in ("duplicate", "ambiguous", "two button", "identical", "double")):
         layout = "duplicate_target"
     elif any(k in text for k in ("missing", "absent", "no approve", "removed")):
         layout = "missing_target"

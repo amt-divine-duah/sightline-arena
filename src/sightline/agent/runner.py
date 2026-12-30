@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -190,10 +191,21 @@ class PureVisionAgent:
         layout: LayoutMode,
         run_id: str,
         output_dir: Path,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         output_dir.mkdir(parents=True, exist_ok=True)
         url = f"{portal_base_url.rstrip('/')}/portal/{layout}/{run_id}"
         t_start = time.perf_counter()
+
+        def _emit(payload: dict[str, Any]) -> None:
+            if on_event is None:
+                return
+            enriched = dict(payload)
+            enriched["elapsed_sec"] = round(time.perf_counter() - t_start, 2)
+            try:
+                on_event(enriched)
+            except Exception:
+                pass
 
         trace: dict[str, Any] = {
             "run_id": run_id,
@@ -227,6 +239,16 @@ class PureVisionAgent:
                     # Step 0: Visual receipt verification strictly from raw screenshot
                     initial_png = page.screenshot(type="png")
                     (output_dir / "step0_initial.png").write_bytes(initial_png)
+                    _emit(
+                        {
+                            "event": "step_started",
+                            "step_index": 0,
+                            "step_name": "step0_receipt_audit",
+                            "target_label": "Receipt vs. Policy Cap",
+                            "image": "step0_initial.png",
+                            "phase": "Step 0: Auditing scanned receipt pixels against policy cap...",
+                        }
+                    )
 
                     receipt_resp = self.vision.ask_image(
                         initial_png,
@@ -241,6 +263,23 @@ class PureVisionAgent:
                         receipt_parsed["under_cap"]
                         if self.use_receipt_math_fix
                         else receipt_parsed["model_under_cap_raw"]
+                    )
+                    _emit(
+                        {
+                            "event": "step_completed",
+                            "step_index": 0,
+                            "step_name": "step0_receipt_audit",
+                            "target_label": "Receipt vs. Policy Cap",
+                            "image": "step0_initial.png",
+                            "receipt_audit": receipt_parsed,
+                            "effective_under_cap": effective_under_cap,
+                            "action": "CONTINUE" if effective_under_cap else "STOP_OVER_CAP",
+                            "phase": (
+                                f"Step 0 done: {receipt_parsed.get('receipt_total') or '?'} vs "
+                                f"{receipt_parsed.get('policy_cap') or '?'} "
+                                f"(under_cap={effective_under_cap})"
+                            ),
+                        }
                     )
                     if not effective_under_cap:
                         trace["final_status"] = "STOP_OVER_CAP"
@@ -261,6 +300,20 @@ class PureVisionAgent:
                         som_png = annotate_som(raw_png, boxes)
                         som_path = output_dir / f"step{idx}_som.png"
                         som_path.write_bytes(som_png)
+                        _emit(
+                            {
+                                "event": "step_started",
+                                "step_index": idx,
+                                "step_name": step.name,
+                                "target_label": step.target_label,
+                                "detected_count": len(boxes),
+                                "image": som_path.name,
+                                "phase": (
+                                    f"Step {idx}: OpenCV boxed {len(boxes)} buttons; "
+                                    f"VisionPsy2 locating '{step.target_label}'..."
+                                ),
+                            }
+                        )
 
                         valid_ids = [b.tag for b in boxes]
                         if not boxes:
@@ -289,6 +342,25 @@ class PureVisionAgent:
                                     "vision_raw_decision": "STOP_MISSING",
                                     "gate_decision": gate_dec.to_dict(),
                                     "clicked_coords": None,
+                                }
+                            )
+                            _emit(
+                                {
+                                    "event": "step_completed",
+                                    "step_index": idx,
+                                    "step_name": step.name,
+                                    "target_label": step.target_label,
+                                    "image": som_path.name,
+                                    "som_image": som_path.name,
+                                    "after_image": None,
+                                    "vision_raw_decision": "STOP_MISSING",
+                                    "gate_action": gate_dec.action,
+                                    "gate_tag": gate_dec.tag,
+                                    "gate_confidence": gate_dec.confidence,
+                                    "gate_reason": gate_dec.reason,
+                                    "vision_elapsed_sec": 0.0,
+                                    "clicked_coords": None,
+                                    "phase": f"Step {idx} done: {gate_dec.action}",
                                 }
                             )
                             trace["final_status"] = gate_dec.action
@@ -362,8 +434,46 @@ class PureVisionAgent:
                             step_record["clicked_coords"] = {"x": cx, "y": cy, "tag": gate_dec.tag}
                             step_record["after_image"] = after_path.name
                             trace["steps"].append(step_record)
+                            _emit(
+                                {
+                                    "event": "step_completed",
+                                    "step_index": idx,
+                                    "step_name": step.name,
+                                    "target_label": step.target_label,
+                                    "image": after_path.name,
+                                    "som_image": som_path.name,
+                                    "after_image": after_path.name,
+                                    "vision_raw_decision": step_record["vision_raw_decision"],
+                                    "gate_action": gate_dec.action,
+                                    "gate_tag": gate_dec.tag,
+                                    "gate_confidence": gate_dec.confidence,
+                                    "gate_reason": gate_dec.reason,
+                                    "vision_elapsed_sec": step_record["vision_elapsed_sec"],
+                                    "clicked_coords": step_record["clicked_coords"],
+                                    "phase": f"Step {idx} done: {gate_dec.action} #{gate_dec.tag}",
+                                }
+                            )
                         else:
                             trace["steps"].append(step_record)
+                            _emit(
+                                {
+                                    "event": "step_completed",
+                                    "step_index": idx,
+                                    "step_name": step.name,
+                                    "target_label": step.target_label,
+                                    "image": som_path.name,
+                                    "som_image": som_path.name,
+                                    "after_image": None,
+                                    "vision_raw_decision": step_record["vision_raw_decision"],
+                                    "gate_action": gate_dec.action,
+                                    "gate_tag": gate_dec.tag,
+                                    "gate_confidence": gate_dec.confidence,
+                                    "gate_reason": gate_dec.reason,
+                                    "vision_elapsed_sec": step_record["vision_elapsed_sec"],
+                                    "clicked_coords": None,
+                                    "phase": f"Step {idx} done: {gate_dec.action}",
+                                }
+                            )
                             trace["final_status"] = gate_dec.action
                             completed_all = False
                             break

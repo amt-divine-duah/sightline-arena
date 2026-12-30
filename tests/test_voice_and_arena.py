@@ -61,6 +61,10 @@ def test_voice_command_parser_covers_all_layouts_and_intents() -> None:
     c7 = parse_voice_command("   ")
     assert c7.intent == "unknown"
 
+    c8 = parse_voice_command("Check over cap receipt with LoRA")
+    assert c8.layout == "over_cap_receipt"
+    assert c8.gate == "lora"
+
 
 def test_build_verdict_narration_all_outcomes() -> None:
     txt_ok = build_verdict_narration(
@@ -272,6 +276,101 @@ def test_arena_api_security_and_voice_endpoints() -> None:
     assert client.post("/api/arena/run-live", json={"layout": "bogus", "gate": "local"}).status_code == 400
     assert client.post("/api/arena/run-live", json={"layout": "original", "gate": "bogus"}).status_code == 400
     assert client.get("/api/arena/live-status/nonexistent").status_code == 404
+    assert client.get("/api/arena/live-stream/nonexistent").status_code == 404
+
+
+def test_arena_live_sse_stream_emits_steps_and_done(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import sightline.arena.app as arena_mod
+
+    class FakeLlama:
+        def __init__(self, cfg) -> None:
+            pass
+
+        def ensure_running(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class FakeAgent:
+        def __init__(self, cfg, vc, gate, use_receipt_math_fix: bool = True) -> None:
+            pass
+
+        def run_layout(self, portal_base_url: str, layout: str, run_id: str, output_dir: Path, on_event=None):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / "step0_initial.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            if on_event:
+                on_event({
+                    "event": "step_started",
+                    "step_index": 0,
+                    "step_name": "step0_receipt_audit",
+                    "target_label": "Receipt vs. Policy Cap",
+                    "image": "step0_initial.png",
+                    "phase": "Step 0: auditing...",
+                    "elapsed_sec": 0.1,
+                })
+                on_event({
+                    "event": "step_completed",
+                    "step_index": 0,
+                    "step_name": "step0_receipt_audit",
+                    "target_label": "Receipt vs. Policy Cap",
+                    "image": "step0_initial.png",
+                    "receipt_audit": {"receipt_total": "$92.40", "policy_cap": "$75.00 max", "model_under_cap_raw": False},
+                    "effective_under_cap": False,
+                    "action": "STOP_OVER_CAP",
+                    "phase": "Step 0 done",
+                    "elapsed_sec": 0.2,
+                })
+            # Ensure session exists in mounted portal for evaluator check
+            return {
+                "run_id": run_id,
+                "layout": layout,
+                "gate": "raw",
+                "receipt_audit": {"receipt_total": "$92.40", "policy_cap": "$75.00 max", "model_under_cap_raw": False, "under_cap": False, "arithmetic_corrected": False},
+                "steps": [],
+                "final_status": "STOP_OVER_CAP",
+                "elapsed_sec": 0.2,
+            }
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {"verified_under_cap": False, "approved": False, "status": "Awaiting Review", "clicks": []}
+
+    class FakeClient:
+        def __init__(self, timeout: float = 10.0) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            pass
+
+        def get(self, url: str) -> FakeResp:
+            return FakeResp()
+
+    monkeypatch.setattr(arena_mod, "LlamaServerManager", FakeLlama)
+    monkeypatch.setattr(arena_mod, "PureVisionAgent", FakeAgent)
+    monkeypatch.setattr(arena_mod.httpx, "Client", FakeClient)
+
+    app = create_arena_app(runs_dir=tmp_path)
+    client = TestClient(app)
+    start = client.post("/api/arena/run-live", json={"layout": "over_cap_receipt", "gate": "local"})
+    assert start.status_code == 200
+    job_id = start.json()["job_id"]
+
+    with client.stream("GET", f"/api/arena/live-stream/{job_id}") as resp:
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers.get("content-type", "")
+        raw_sse = "".join(resp.iter_text())
+    assert "event: status" in raw_sse
+    assert "event: step" in raw_sse
+    assert "step0_initial.png" in raw_sse
+    assert "STOP_OVER_CAP" in raw_sse
+    assert "event: done" in raw_sse
 
 
 def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path: Path) -> None:
@@ -345,6 +444,12 @@ def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path:
             page.wait_for_selector("#pane-left .lora-strip", timeout=5000)
             page.wait_for_selector("#pane-right .meter-wrap", timeout=5000)
             assert "step2_after.png" in (page.get_attribute("#pane-left .shot-button img", "src") or "")
+
+            # Verify 6th over_cap_receipt scenario tab renders cleanly with zero console errors
+            page.click('#layout-tabs button[data-layout="over_cap_receipt"]')
+            page.wait_for_timeout(150)
+            assert "Over-Cap Receipt Trap" in page.inner_text("#story-text")
+            assert len(console_errors) == 0, f"Browser errors detected: {console_errors}"
 
             # Verify click-to-zoom lightbox opens and closes cleanly
             page.click("#pane-left .shot-button")

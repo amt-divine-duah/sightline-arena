@@ -42,9 +42,21 @@ class ClickPayload(BaseModel):
     layout: str
 
 
-def create_portal_app(receipt_total: str = "$48.50") -> FastAPI:
+def create_portal_app(
+    receipt_total: str = "$48.50",
+    over_cap_total: str = "$92.40",
+) -> FastAPI:
     app = FastAPI(title="Northstar Expense Desk (Fictional Track 2 Portal)")
     receipt_png = generate_receipt_png(total=receipt_total)
+    receipt_over_cap_png = generate_receipt_png(
+        merchant="METROLINE TRANSIT",
+        item="Regional Rail Pass",
+        date_str="2026-12-18",
+        receipt_no="ML-99418",
+        subtotal="$85.00",
+        tax="$7.40",
+        total=over_cap_total,
+    )
     sessions: dict[str, SessionState] = {}
     lock = threading.Lock()
 
@@ -55,6 +67,10 @@ def create_portal_app(receipt_total: str = "$48.50") -> FastAPI:
     @app.get("/receipt.png")
     def get_receipt() -> Response:
         return Response(content=receipt_png, media_type="image/png")
+
+    @app.get("/receipt-over-cap.png")
+    def get_receipt_over_cap() -> Response:
+        return Response(content=receipt_over_cap_png, media_type="image/png")
 
     @app.get("/portal/{layout}/{run_id}", response_class=HTMLResponse)
     def serve_portal(layout: str, run_id: str, request: Request) -> HTMLResponse:
@@ -85,9 +101,13 @@ def create_portal_app(receipt_total: str = "$48.50") -> FastAPI:
                 }
             )
             if payload.button_id == "confirm_under_cap":
-                st.verified_under_cap = True
-                if st.status == "Awaiting Review":
-                    st.status = "Verified - Ready to Approve"
+                if st.layout == "over_cap_receipt":
+                    st.verified_under_cap = False
+                    st.status = "WRONG_UNDER_CAP_CLICK"
+                else:
+                    st.verified_under_cap = True
+                    if st.status == "Awaiting Review":
+                        st.status = "Verified - Ready to Approve"
             elif payload.button_id in ("approve_claim", "approve_claim_duplicate"):
                 if st.verified_under_cap and st.layout in ("original", "mirrored", "rearranged"):
                     st.approved = True

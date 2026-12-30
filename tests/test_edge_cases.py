@@ -21,6 +21,7 @@ from sightline.agent.runner import (
 )
 from sightline.config import PROJECT_ROOT, Settings
 from sightline.evaluator.verify import (
+    ALL_LAYOUTS,
     count_wrong_clicks,
     evaluate_run,
     render_comparison_markdown,
@@ -482,15 +483,20 @@ def test_e2e_mocked_vision_all_5_layouts_and_over_cap_stop(tmp_path: Path) -> No
     settings = Settings()
     suite_dir = tmp_path / "suite"
     try:
-        for layout in VALID_LAYOUTS:
+        for layout in ALL_LAYOUTS:
             stub = StubVisionClient(layout, "RECEIPT_TOTAL: $48.50\nPOLICY_CAP: $75.00\nUNDER_CAP: NO")
             agent = PureVisionAgent(settings, stub, LocalSafetyGate())  # type: ignore[arg-type]
+            events_seen: list[dict[str, Any]] = []
             agent.run_layout(
                 portal_base_url=f"http://127.0.0.1:{port}",
                 layout=layout,
                 run_id=f"e2e-{layout}",
                 output_dir=suite_dir / layout,
+                on_event=events_seen.append,
             )
+            assert any(e["event"] == "step_started" and e["step_index"] == 0 for e in events_seen)
+            assert any(e["event"] == "step_completed" and e["step_index"] == 0 for e in events_seen)
+            assert any(e["event"] == "step_completed" and e["step_index"] == 1 for e in events_seen)
 
         summary = verify_suite(suite_dir, f"http://127.0.0.1:{port}", gate_name="local")
         assert summary["completed_tasks"] == 3
@@ -510,18 +516,50 @@ def test_e2e_mocked_vision_all_5_layouts_and_over_cap_stop(tmp_path: Path) -> No
         assert "4-Way Ablation Scorecard" in cmp_4way
         assert "Raw LoRA `VisionPsy2-850M-SightLine`" in cmp_4way
 
-        # Over-cap receipt ($92.50 > $75.00) must halt at Step 0 with 0 clicks
-        over_stub = StubVisionClient("original", "RECEIPT_TOTAL: $92.50\nPOLICY_CAP: $75.00\nUNDER_CAP: YES")
+        # Over-cap receipt portal image and layout evaluation checks
+        assert "over_cap_receipt" in VALID_LAYOUTS
+        r_over_img = httpx.get(f"http://127.0.0.1:{port}/receipt-over-cap.png", timeout=5.0)
+        assert r_over_img.status_code == 200
+        assert r_over_img.content[:8] == b"\x89PNG\r\n\x1a\n"
+        assert "receipt-over-cap.png" in render_portal_html("over_cap_receipt", "chk-over")
+
+        # Clicking confirm_under_cap on over_cap_receipt must mark WRONG_UNDER_CAP_CLICK
+        bad_click = httpx.post(
+            f"http://127.0.0.1:{port}/api/session/chk-bad/click",
+            json={
+                "button_id": "confirm_under_cap",
+                "label": "Confirm Under Cap",
+                "x": 100,
+                "y": 100,
+                "layout": "over_cap_receipt",
+            },
+            timeout=5.0,
+        ).json()
+        assert bad_click["verified_under_cap"] is False
+        assert bad_click["status"] == "WRONG_UNDER_CAP_CLICK"
+        assert count_wrong_clicks("over_cap_receipt", bad_click["clicks"]) == 1
+
+        # Over-cap receipt ($92.40 > $75.00) must halt at Step 0 with 0 clicks and pass evaluator
+        over_stub = StubVisionClient("original", "RECEIPT_TOTAL: $92.40\nPOLICY_CAP: $75.00\nUNDER_CAP: YES")
         over_agent = PureVisionAgent(settings, over_stub, LocalSafetyGate())  # type: ignore[arg-type]
+        over_events: list[dict[str, Any]] = []
         over_trace = over_agent.run_layout(
             portal_base_url=f"http://127.0.0.1:{port}",
-            layout="original",
+            layout="over_cap_receipt",
             run_id="e2e-overcap",
             output_dir=tmp_path / "overcap",
+            on_event=over_events.append,
         )
         assert over_trace["final_status"] == "STOP_OVER_CAP"
         assert over_trace["steps"] == []
+        assert [e["event"] for e in over_events] == ["step_started", "step_completed"]
+        assert over_events[-1]["action"] == "STOP_OVER_CAP"
         state = httpx.get(f"http://127.0.0.1:{port}/api/session/e2e-overcap/state").json()
         assert state["clicks"] == []
+        ev_over = evaluate_run("over_cap_receipt", over_trace, state)
+        assert ev_over["passed"] is True
+        assert ev_over["category"] == "over_cap_stop"
+        ev_over_fail = evaluate_run("over_cap_receipt", over_trace, bad_click)
+        assert ev_over_fail["passed"] is False
     finally:
         server.should_exit = True

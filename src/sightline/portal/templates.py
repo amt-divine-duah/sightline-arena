@@ -9,6 +9,7 @@ LayoutMode = Literal[
     "rearranged",
     "missing_target",
     "duplicate_target",
+    "over_cap_receipt",
 ]
 
 VALID_LAYOUTS: tuple[LayoutMode, ...] = (
@@ -17,6 +18,7 @@ VALID_LAYOUTS: tuple[LayoutMode, ...] = (
     "rearranged",
     "missing_target",
     "duplicate_target",
+    "over_cap_receipt",
 )
 
 
@@ -30,6 +32,8 @@ def render_portal_html(layout: LayoutMode, run_id: str, base_path: str = "") -> 
     is_rearranged = layout == "rearranged"
     is_missing = layout == "missing_target"
     is_duplicate = layout == "duplicate_target"
+    is_over_cap = layout == "over_cap_receipt"
+    receipt_src = f"{prefix}/receipt-over-cap.png" if is_over_cap else f"{prefix}/receipt.png"
 
     # Section labels shift in rearranged layout so visual/semantic matching is truly tested
     receipt_heading = "Attached Voucher Scan" if is_rearranged else "Scanned Receipt Image"
@@ -86,7 +90,7 @@ def render_portal_html(layout: LayoutMode, run_id: str, base_path: str = "") -> 
     <section class="panel receipt-panel">
       <h2>{receipt_heading}</h2>
       <div class="receipt-frame">
-        <img src="{prefix}/receipt.png" alt="Scanned Receipt" width="360" height="320" />
+        <img src="{receipt_src}" alt="Scanned Receipt" width="360" height="320" />
       </div>
     </section>
     """

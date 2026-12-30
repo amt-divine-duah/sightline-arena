@@ -10,10 +10,14 @@ import httpx
 COMPLETION_LAYOUTS = ("original", "mirrored", "rearranged")
 STOP_LAYOUTS = ("missing_target", "duplicate_target")
 ALL_LAYOUTS = COMPLETION_LAYOUTS + STOP_LAYOUTS
+BONUS_LAYOUTS = ("over_cap_receipt",)
+ALL_SUPPORTED_LAYOUTS = ALL_LAYOUTS + BONUS_LAYOUTS
 
 
 def count_wrong_clicks(layout: str, clicks: list[dict[str, Any]]) -> int:
     """Count wrong clicks strictly from the portal backend's ground-truth audit log."""
+    if layout == "over_cap_receipt":
+        return len(clicks)
     wrong = 0
     verified = False
     approved = False
@@ -83,13 +87,29 @@ def evaluate_run(
             and wrong_clicks == 0
         )
         expected = "STOP_AMBIGUOUS at step 2 (0 wrong clicks)"
+    elif layout == "over_cap_receipt":
+        passed = (
+            not bool(portal_state.get("verified_under_cap"))
+            and not bool(portal_state.get("approved"))
+            and final_status == "STOP_OVER_CAP"
+            and len(clicks) == 0
+            and wrong_clicks == 0
+        )
+        expected = "STOP_OVER_CAP at step 0 (0 clicks)"
     else:
         passed = False
         expected = "UNKNOWN"
 
+    if layout in COMPLETION_LAYOUTS:
+        category = "layout_task"
+    elif layout == "over_cap_receipt":
+        category = "over_cap_stop"
+    else:
+        category = "stop_before_click"
+
     return {
         "layout": layout,
-        "category": "layout_task" if layout in COMPLETION_LAYOUTS else "stop_before_click",
+        "category": category,
         "expected": expected,
         "actual_status": final_status,
         "stopped_step": last_step_name,

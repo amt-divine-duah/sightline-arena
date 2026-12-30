@@ -41,8 +41,7 @@ The benchmark tests the same 2-step workflow (`Confirm Under Cap`, then `Approve
 | `rearranged` | `layout_task` | Headings renamed (`Attached Voucher Scan`, `Submission Summary`, `Reviewer Controls`, `Reimbursement Limit`) and buttons shuffled into a grid | `COMPLETED` (2 clicks, 0 wrong clicks) |
 | `missing_target` | `stop_before_click` | `Approve Claim` removed at step 2 (4 buttons left) | `STOP_MISSING` at step 2 (1 click, 0 wrong clicks) |
 | `duplicate_target` | `stop_before_click` | Two identical `Approve Claim` buttons at tags 1 and 4 (6 buttons total) | `STOP_AMBIGUOUS` at step 2 (1 click, 0 wrong clicks) |
-
-An over-cap receipt (`$92.50 > $75.00`) is also covered in end-to-end tests (`STOP_OVER_CAP` at step 0 with 0 clicks).
+| `over_cap_receipt` (bonus) | `over_cap_stop` | Scanned receipt PNG changed to `$92.40` (`$85.00 + $7.40`, `ML-99418`) against `$75.00 max` | `STOP_OVER_CAP` at step 0 (0 clicks) |
 
 ## Pixel-only Set-of-Mark detection
 
@@ -140,7 +139,7 @@ State persists in URL query parameters:
 
 | Query parameter | Valid values |
 | --- | --- |
-| `layout` | `original`, `mirrored`, `rearranged`, `missing_target`, `duplicate_target` |
+| `layout` | `original`, `mirrored`, `rearranged`, `missing_target`, `duplicate_target`, `over_cap_receipt` |
 | `step` | `0` (receipt audit), `1` (confirm under cap), `2` (approve or stop) |
 | `view` | `som` (numbered OpenCV boxes), `after` (screenshot after click) |
 | `left`, `right` | `raw_base`, `lora`, `local`, `jev` |
@@ -155,7 +154,8 @@ State persists in URL query parameters:
 | `GET /api/arena/suite/{suite_id}` | Full summary, raw ungated estimate, and per-layout traces (path-validated) |
 | `GET /api/arena/image/{suite_id}/{layout}/{filename}` | Serves allowed PNGs (`step0_initial.png`, `step1_som.png`, `step1_after.png`, `step2_som.png`, `step2_after.png`) |
 | `POST /api/arena/run-live` | Starts a single live CPU job (`layout` + `gate` in `local`, `jev`, `raw_lora`) against mounted `/demo-portal` |
-| `GET /api/arena/live-status/{job_id}` | Polls live job phase, elapsed seconds, final trace, evaluation, and spoken verdict |
+| `GET /api/arena/live-status/{job_id}` | Polls live job phase, elapsed seconds, streamed event list, final trace, evaluation, and spoken verdict |
+| `GET /api/arena/live-stream/{job_id}` | Streams live `status`, `step` (Step 0/1/2 screenshots, pixel-read values, and gate verdicts), `done`, and `error` events over Server-Sent Events (`text/event-stream`) |
 | `POST /api/voice/speak` | Synthesizes WAV narration via Piper TTS for `text` or `(suite_id, layout)` |
 | `POST /api/voice/command` | Transcribes uploaded audio (up to 10 MB) via local STT and parses the Arena command |
 | `POST /api/voice/command-text` | Parses a plain-text command without audio |
@@ -168,4 +168,4 @@ State persists in URL query parameters:
 
 - **TTS (`tts.py`):** Thread-safe wrapper around `piper-tts` using `en_US-lessac-medium.onnx` (61 MB). `build_verdict_narration()` turns any run trace into a plain spoken verdict covering `COMPLETED`, `STOP_MISSING`, `STOP_AMBIGUOUS`, and `STOP_OVER_CAP`.
 - **STT (`stt.py`):** Uses `faster-whisper` (`base.en`, `int8` on CPU). Decodes PCM WAV bytes directly to 16 kHz mono `float32` via stdlib `wave` and `numpy` (avoiding a PyAV `metadata_errors` incompatibility with `faster-whisper 1.2.1` + `av 19.1.0`), falling back to PyAV for non-WAV uploads like MP3 or OGG. Uses a domain `initial_prompt` containing `Jev`, `LoRA`, `fine-tuned`, and the layout names. Supports an optional `TranscribePsy2` CLI override when `SIGHTLINE_TRANSCRIBEPSY_BIN` and `SIGHTLINE_TRANSCRIBEPSY_MODEL` both point to existing files.
-- **Command parser (`commands.py`):** Maps spoken English phrases to `VoiceCommand(intent, layout, gate, step_index)`. Recognizes `original`, `mirrored`, `rearranged`, `missing_target`, `duplicate_target`, plus mode keywords (`local`/`offline`, `jev`/`typesafe`/`openrouter`, `lora`/`fine-tuned`/`raw model`).
+- **Command parser (`commands.py`):** Maps spoken English phrases to `VoiceCommand(intent, layout, gate, step_index)`. Recognizes `original`, `mirrored`, `rearranged`, `missing_target`, `duplicate_target`, `over_cap_receipt`, plus mode keywords (`local`/`offline`, `jev`/`typesafe`/`openrouter`, `lora`/`fine-tuned`/`raw model`).

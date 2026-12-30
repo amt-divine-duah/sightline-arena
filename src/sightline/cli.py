@@ -15,7 +15,13 @@ import uvicorn
 from sightline.agent.runner import PureVisionAgent
 from sightline.arena.app import create_arena_app, list_verified_suites, load_suite_payload
 from sightline.config import DEFAULT_RUNS_DIR, PROJECT_ROOT, Settings
-from sightline.evaluator.verify import ALL_LAYOUTS, render_comparison_markdown, verify_suite
+from sightline.evaluator.verify import (
+    ALL_LAYOUTS,
+    ALL_SUPPORTED_LAYOUTS,
+    evaluate_run,
+    render_comparison_markdown,
+    verify_suite,
+)
 from sightline.gates.base import SafetyGate
 from sightline.gates.jev_gate import JevSafetyGate
 from sightline.gates.local_gate import LocalSafetyGate
@@ -102,6 +108,11 @@ def cmd_eval(args: argparse.Namespace) -> None:
         layouts: tuple[LayoutMode, ...] = (
             tuple(args.layouts) if args.layouts else ALL_LAYOUTS  # type: ignore[assignment]
         )
+        invalid_layouts = [ly for ly in layouts if ly not in ALL_SUPPORTED_LAYOUTS]
+        if invalid_layouts:
+            raise SystemExit(
+                f"Unsupported layout(s): {invalid_layouts}. Valid: {list(ALL_SUPPORTED_LAYOUTS)}"
+            )
 
         for layout in layouts:
             run_id = f"{suite_id}-{layout}"
@@ -115,6 +126,18 @@ def cmd_eval(args: argparse.Namespace) -> None:
             print(
                 f"  -> status={tr['final_status']} elapsed={tr['elapsed_sec']}s "
                 f"steps={len(tr['steps'])}"
+            )
+            with httpx.Client(timeout=10.0) as client:
+                st_resp = client.get(f"{portal_base}/api/session/{run_id}/state")
+                st_resp.raise_for_status()
+                portal_state = st_resp.json()
+            ev = evaluate_run(layout, tr, portal_state)
+            (suite_dir / layout / "eval.json").write_text(
+                json.dumps(ev, indent=2), encoding="utf-8"
+            )
+            print(
+                f"  -> eval passed={ev['passed']} expected='{ev['expected']}' "
+                f"portal_status={ev['portal_status']} wrong_clicks={ev['wrong_clicks']}"
             )
 
         if set(layouts) == set(ALL_LAYOUTS):
