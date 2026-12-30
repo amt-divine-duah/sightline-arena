@@ -537,14 +537,27 @@ def create_arena_app(
                 (s["suite_id"] for s in suites if s["gate"] == preferred_gate and s["completed_tasks"] == 3),
                 suites[0]["suite_id"],
             )
-        if target_suite_id and cmd.layout:
-            try:
-                payload = load_suite_payload(base_runs, target_suite_id)
+        if cmd.layout:
+            candidate_ids: list[str] = []
+            if target_suite_id:
+                candidate_ids.append(target_suite_id)
+            for pref in ("raw", "local"):
+                for s in suites:
+                    if s["gate"] == pref and s["suite_id"] not in candidate_ids:
+                        candidate_ids.append(s["suite_id"])
+            for s in suites:
+                if s["suite_id"] not in candidate_ids:
+                    candidate_ids.append(s["suite_id"])
+            for cid in candidate_ids:
+                try:
+                    payload = load_suite_payload(base_runs, cid)
+                except HTTPException:
+                    continue
                 trace = payload["traces"].get(cmd.layout)
                 if trace:
                     verdict_text = build_verdict_narration(trace)
-            except HTTPException:
-                pass
+                    target_suite_id = cid
+                    break
 
         return {
             "synthesized_command_text": req.command_text,

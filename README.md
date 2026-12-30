@@ -71,7 +71,7 @@ Downloaded files:
 ## Quick start
 
 ```bash
-# 1. Run the automated test suite (20 tests, includes Track 2 AST isolation, SSE live stream, and real Chrome check)
+# 1. Run the automated test suite (23 tests, includes Track 2 AST isolation, SSE live stream, and real Chrome check)
 uv run pytest -v
 
 # 2. Launch the 4-way Chaos Arena web UI at http://127.0.0.1:8096
@@ -180,7 +180,7 @@ sightline-arena/
 │   ├── training/synth_dataset.py   # Disjoint synthetic dataset generator
 │   ├── vision/{client.py,som.py}   # llama-server client and OpenCV SoM
 │   └── voice/{commands,stt,tts}.py # Offline Piper TTS and faster-whisper STT
-└── tests/                          # 20 unit, AST-isolation, SSE, voice, and Chrome tests
+└── tests/                          # 23 unit, AST-isolation, SSE, voice, and Chrome tests
 ```
 
 ## Troubleshooting

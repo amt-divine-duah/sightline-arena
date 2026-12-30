@@ -56,7 +56,7 @@ def parse_voice_command(transcript: str) -> VoiceCommand:
         layout = "mirrored"
     elif any(k in text for k in ("rearranged", "shuffled", "scrambled", "reordered", "grid")):
         layout = "rearranged"
-    elif any(k in text for k in ("original", "default", "standard", "baseline")):
+    elif any(k in text for k in ("original", "default", "standard", "baseline", "normal")):
         layout = "original"
 
     # Detect gate / model mode preference
@@ -98,7 +98,7 @@ def parse_voice_command(transcript: str) -> VoiceCommand:
         summary = "Focus Arena on " + ", ".join(parts)
     else:
         intent = "unknown"
-        summary = f"Unrecognized command: '{transcript.strip()}'. Mention a layout (original, mirrored, rearranged, missing, duplicate) or say 'speak verdict'."
+        summary = f"Unrecognized command: '{transcript.strip()}'. Mention a layout (original, mirrored, rearranged, missing, duplicate, over cap) or say 'speak verdict'."
 
     return VoiceCommand(
         intent=intent,

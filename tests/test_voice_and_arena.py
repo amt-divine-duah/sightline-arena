@@ -373,6 +373,99 @@ def test_arena_live_sse_stream_emits_steps_and_done(monkeypatch: pytest.MonkeyPa
     assert "event: done" in raw_sse
 
 
+def test_voice_command_normal_page_label() -> None:
+    cmd = parse_voice_command("Show normal page")
+    assert cmd.layout == "original"
+    assert cmd.intent == "inspect"
+
+    unknown = parse_voice_command("xyzzy completely unrelated")
+    assert unknown.intent == "unknown"
+    assert "over cap" in unknown.summary.lower()
+
+
+def test_demo_roundtrip_over_cap_falls_back_when_jev_lacks_layout(tmp_path: Path) -> None:
+    import json
+
+    # Create a Jev 5-layout suite lacking over_cap_receipt
+    jev_dir = tmp_path / "20261225-jev"
+    jev_dir.mkdir()
+    (jev_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "gate": "jev",
+                "model": "VisionPsy2-850M",
+                "completed_tasks": 3,
+                "correct_stops": 2,
+                "wrong_clicks": 0,
+                "runs": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Create a Raw LoRA suite that includes over_cap_receipt
+    raw_dir = tmp_path / "20261228-raw-lora"
+    (raw_dir / "over_cap_receipt").mkdir(parents=True)
+    (raw_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "gate": "raw",
+                "model": "VisionPsy2-850M-SightLine",
+                "completed_tasks": 3,
+                "correct_stops": 2,
+                "wrong_clicks": 0,
+                "runs": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (raw_dir / "over_cap_receipt" / "trace.json").write_text(
+        json.dumps(
+            {
+                "run_id": "r1",
+                "layout": "over_cap_receipt",
+                "gate": "raw",
+                "final_status": "STOP_OVER_CAP",
+                "receipt_audit": {
+                    "receipt_total": "$92.40",
+                    "policy_cap": "$75.00 max",
+                    "model_under_cap_raw": False,
+                    "under_cap": False,
+                    "arithmetic_corrected": False,
+                },
+                "steps": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_arena_app(runs_dir=tmp_path)
+    client = TestClient(app)
+    resp = client.post(
+        "/api/voice/demo-roundtrip",
+        json={
+            "command_text": "Show over cap receipt with Jev gate and explain verdict",
+            "suite_id": "20261225-jev",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["command"]["layout"] == "over_cap_receipt"
+    assert "$92.40" in data["verdict_text"]
+    assert "Stopped at receipt audit" in data["verdict_text"]
+    assert data["suite_id"] == "20261228-raw-lora"
+
+
+def test_arena_ui_contains_6_tests_and_stream_resilience() -> None:
+    from sightline.arena.ui import render_arena_html
+
+    html = render_arena_html()
+    assert "any of the 6 expense-portal tests below" in html
+    assert 'replaceAll("_", " ")' in html
+    assert "function resolveModeAndSuiteForLayout(" in html
+    assert 'const running = document.getElementById("btn-run-live").disabled;' in html
+
+
 def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path: Path) -> None:
     """Prove the live Chaos Arena dashboard loads both Local and Jev panes with zero JS errors."""
     port = 18097

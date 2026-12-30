@@ -947,7 +947,7 @@ def render_arena_html() -> str:
       <div class="guide-steps">
         <div class="guide-step">
           <h2><span class="step-num" aria-hidden="true">1</span> Pick a Website Test</h2>
-          <p>Choose any of the 5 expense-portal versions below. Start with <strong>#5 Duplicate Button</strong> to compare Raw Base AI against Raw LoRA, Local Gate, and TypeSafe Jev.</p>
+          <p>Choose any of the 6 expense-portal tests below. Start with <strong>#5 Duplicate Button</strong> to compare Raw Base AI against Raw LoRA, Local Gate, and TypeSafe Jev.</p>
         </div>
         <div class="guide-step">
           <h2><span class="step-num" aria-hidden="true">2</span> Step Through the AI’s Eyes</h2>
@@ -1294,6 +1294,30 @@ def render_arena_html() -> str:
       return state.localId || state.jevId;
     }
 
+    function resolveModeAndSuiteForLayout(preferredMode, layout) {
+      const seen = new Set();
+      const rawOrder = [preferredMode, state.rightMode, state.leftMode, "lora", "local", "jev"];
+      const candidates = rawOrder.filter(m => {
+        if (!m || m === "raw_base" || seen.has(m)) return false;
+        seen.add(m);
+        return true;
+      });
+      for (const m of candidates) {
+        const data = getSuiteDataForMode(m);
+        const sid = getSuiteIdForMode(m);
+        if (sid && data && data.traces && data.traces[layout]) {
+          return { mode: m, suiteId: sid };
+        }
+      }
+      const fallbackMode = (preferredMode && preferredMode !== "raw_base")
+        ? preferredMode
+        : (state.rightMode !== "raw_base" ? state.rightMode : state.leftMode);
+      return {
+        mode: fallbackMode,
+        suiteId: getSuiteIdForMode(fallbackMode) || state.jevId || state.loraId || state.localId,
+      };
+    }
+
     function renderPane(containerId, mode) {
       const el = document.getElementById(containerId);
       const metaInfo = PANE_META[mode] || PANE_META.local;
@@ -1598,8 +1622,8 @@ def render_arena_html() -> str:
     }
 
     async function speakCurrentVerdict(preferredGate = null, customText = null, statusPrefix = "") {
-      const modeToSpeak = preferredGate || (state.rightMode !== "raw_base" ? state.rightMode : state.leftMode);
-      const targetSuite = getSuiteIdForMode(modeToSpeak) || state.jevId || state.loraId || state.localId;
+      const resolved = resolveModeAndSuiteForLayout(preferredGate, state.layout);
+      const targetSuite = resolved.suiteId;
       if (!customText && !targetSuite) {
         setVoiceStatus("No benchmark run loaded yet. Click \"Run Live AI Test\" or run 'uv run sightline eval --gate local' first.");
         return;
@@ -2104,13 +2128,16 @@ def render_arena_html() -> str:
       });
       document.getElementById("btn-run-live").addEventListener("click", startLiveTest);
       document.getElementById("btn-close-live").addEventListener("click", () => {
-        if (state.liveEventSource) {
-          state.liveEventSource.close();
-          state.liveEventSource = null;
-        }
-        if (state.livePollTimer) {
-          clearInterval(state.livePollTimer);
-          state.livePollTimer = null;
+        const running = document.getElementById("btn-run-live").disabled;
+        if (!running) {
+          if (state.liveEventSource) {
+            state.liveEventSource.close();
+            state.liveEventSource = null;
+          }
+          if (state.livePollTimer) {
+            clearInterval(state.livePollTimer);
+            state.livePollTimer = null;
+          }
         }
         document.getElementById("live-panel").classList.remove("visible");
       });
@@ -2146,13 +2173,14 @@ def render_arena_html() -> str:
         btn.disabled = true;
         setVoiceStatus("Running offline voice demo (Piper TTS -> local STT -> verdict)...");
         try {
-          const demoGate = state.rightMode === "lora" ? "LoRA" : "Jev gate";
-          const demoSuiteId = getSuiteIdForMode(state.rightMode) || state.jevId || state.loraId || state.localId;
+          const resolved = resolveModeAndSuiteForLayout(state.rightMode, state.layout);
+          const demoGate = resolved.mode === "lora" ? "LoRA" : (resolved.mode === "local" ? "Local gate" : "Jev gate");
+          const demoSuiteId = resolved.suiteId;
           const r = await fetch("/api/voice/demo-roundtrip", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              command_text: `Show ${state.layout.replace("_", " ")} with ${demoGate} and explain verdict`,
+              command_text: `Show ${state.layout.replaceAll("_", " ")} with ${demoGate} and explain verdict`,
               suite_id: demoSuiteId,
             }),
           });
@@ -2165,7 +2193,7 @@ def render_arena_html() -> str:
           renderAll();
           const demoMsg = `Voice demo OK (${d.stt_backend}, ${d.stt_elapsed_sec}s): heard "${d.transcript}"`;
           setVoiceStatus(demoMsg);
-          await speakCurrentVerdict(state.rightMode, d.verdict_text, demoMsg);
+          await speakCurrentVerdict(resolved.mode, d.verdict_text, demoMsg);
         } catch (err) {
           setVoiceStatus("Voice demo failed: " + err.message);
         } finally {

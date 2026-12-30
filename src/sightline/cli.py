@@ -225,15 +225,18 @@ def cmd_voice_demo(args: argparse.Namespace) -> None:
     verdict_text = cmd.summary
     suites = list_verified_suites(DEFAULT_RUNS_DIR)
     if suites and cmd.layout:
-        preferred = cmd.gate or "jev"
+        preferred = "raw" if cmd.gate == "lora" else (cmd.gate or "jev")
         sid = next(
             (s["suite_id"] for s in suites if s["gate"] == preferred and s["completed_tasks"] == 3),
             suites[0]["suite_id"],
         )
-        payload = load_suite_payload(DEFAULT_RUNS_DIR, sid)
-        trace = payload["traces"].get(cmd.layout)
-        if trace:
-            verdict_text = build_verdict_narration(trace)
+        candidate_ids = [sid] + [s["suite_id"] for s in suites if s["suite_id"] != sid]
+        for cid in candidate_ids:
+            payload = load_suite_payload(DEFAULT_RUNS_DIR, cid)
+            trace = payload["traces"].get(cmd.layout)
+            if trace:
+                verdict_text = build_verdict_narration(trace)
+                break
 
     verdict_wav_path = out_dir / "spoken_verdict.wav"
     tts.synthesize_to_file(verdict_text, verdict_wav_path)
