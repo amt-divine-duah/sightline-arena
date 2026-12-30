@@ -1815,7 +1815,12 @@ def render_arena_html() -> str:
       }
       btn.disabled = false;
       btn.textContent = "Run Live AI Test";
+      const wasHidden = !panel.classList.contains("visible");
       panel.classList.add("visible");
+      if (wasHidden) {
+        const prefersReduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        panel.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
+      }
 
       if (job.status === "failed") {
         titleEl.textContent = "Live Test Failed";
@@ -1909,6 +1914,8 @@ def render_arena_html() -> str:
       }
 
       panel.classList.add("visible");
+      const prefersReduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      panel.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
       btn.disabled = true;
       btn.textContent = "Running Live Test…";
       titleEl.innerHTML = `Running Live AI Test on “${escapeHtml(state.layout)}” (${escapeHtml(gate)} gate)<span class="live-stream-pill">SSE Live</span>`;

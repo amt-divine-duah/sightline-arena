@@ -464,6 +464,7 @@ def test_arena_ui_contains_6_tests_and_stream_resilience() -> None:
     assert 'replaceAll("_", " ")' in html
     assert "function resolveModeAndSuiteForLayout(" in html
     assert 'const running = document.getElementById("btn-run-live").disabled;' in html
+    assert "panel.scrollIntoView(" in html
 
 
 def test_arena_renders_cleanly_in_real_chrome_with_zero_console_errors(tmp_path: Path) -> None:
