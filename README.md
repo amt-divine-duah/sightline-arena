@@ -6,6 +6,7 @@ SightLine Arena is a pure-vision computer-use agent, 4-way comparison web UI, an
 
 ## Quick links
 
+- **Demo video (1m 58s):** [Watch on YouTube](https://youtu.be/rOukvtv3RrA)
 - **Evaluation results and raw traces:** [RESULTS.md](RESULTS.md)
 - **Architecture, prompts, and API reference:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **LoRA dataset and training guide:** [docs/TRAINING.md](docs/TRAINING.md)
